@@ -8,7 +8,8 @@
 
 - `GET /` — 앱 화면(`index.html`)
 - `GET /manifest.json`, `GET /sw.js`, `GET /icon-192.png`, `GET /icon-512.png` — PWA 자산
-- `GET /api/load` — 캐시된 스캔 결과(90초 TTL) 또는 새 스캔
+- `GET /api/load` — 캐시된 스캔 결과(90초 TTL) 또는 새 스캔. 최신 빗썸 시세로 가격 필드를 덮어써서 내려줌
+- `GET /api/prices` — 초경량 실시간 시세(빗썸 ticker만 단독 호출, 최대 3초 마이크로 캐시). 페이지가 10초마다 호출해 가격·등락률·거래대금 갱신
 - `GET /api/scan?refresh=1` — 강제 재스캔
 - `GET /api/coin/<symbol>` — 개별 코인 상세(차트·패턴)
 - `GET /api/search?q=` — 코인 검색

@@ -208,6 +208,115 @@ def get_ticker():
         raise
 
 
+# ---------------------------------------------------------------- live prices (/api/prices)
+
+PRICE_MICRO_TTL = 3  # 실시간 시세는 최대 3초까지만 캐시해서 빗썸을 과하게 부르지 않는다.
+
+
+def get_live_ticker():
+    """Return (ticker, fetched_at) at most PRICE_MICRO_TTL seconds old, fetching Bithumb alone."""
+    data, ts = cache_get("ticker", PRICE_MICRO_TTL)
+    if data:
+        return data, ts
+    try:
+        data = fetch_ticker()
+        return data, time.time()
+    except Exception:
+        old, old_ts = cache_get("ticker")
+        if old:
+            return old, old_ts
+        raise
+
+
+def public_price_row(row):
+    return {
+        "price": price_round(row["price"]),
+        "change_24h": round(row["change_24h"], 2),
+        "value_24h": row["value_24h"],
+        "value_short": won_short(row["value_24h"]),
+        "high_24h": price_round(row["high_24h"]),
+        "low_24h": price_round(row["low_24h"]),
+    }
+
+
+def build_market_live(ticker, names=None):
+    """Market summary (BTC/ETH cards + up/down breadth) built from the ticker alone."""
+    names = names or {}
+    up = down = flat = 0
+    for row in ticker.values():
+        ch = row.get("change_24h") or 0
+        if ch > 0:
+            up += 1
+        elif ch < 0:
+            down += 1
+        else:
+            flat += 1
+    total = up + down + flat
+
+    def card(sym, default_name):
+        row = ticker.get(sym)
+        if not row:
+            return None
+        out = {"symbol": sym, "name": names.get(sym) or default_name}
+        out.update(public_price_row(row))
+        return out
+
+    return {
+        "btc": card("BTC", "비트코인"),
+        "eth": card("ETH", "이더리움"),
+        "up_count": up,
+        "down_count": down,
+        "flat_count": flat,
+        "total_markets": total,
+        "up_ratio": round(up / total, 3) if total else 0,
+        "down_ratio": round(down / total, 3) if total else 0,
+    }
+
+
+def apply_ticker_overlay(payload, ticker):
+    """Return a copy of a scan/detail payload with only its price fields refreshed from ticker."""
+    if not isinstance(payload, dict) or not ticker:
+        return payload
+    out = dict(payload)
+    if isinstance(out.get("market"), dict):
+        live = build_market_live(ticker)
+        m = dict(out["market"])
+        for key in ("up_count", "down_count", "flat_count", "total_markets", "up_ratio", "down_ratio"):
+            m[key] = live[key]
+        for key in ("btc", "eth"):
+            if live.get(key):
+                card = dict(m.get(key) or {})
+                card.update(live[key])
+                m[key] = card
+        out["market"] = m
+
+    def patch(item):
+        if not isinstance(item, dict):
+            return item
+        t = ticker.get(item.get("symbol"))
+        if not t:
+            return item
+        r = dict(item)
+        r["price"] = price_round(t["price"])
+        r["change_24h"] = round(t["change_24h"], 2)
+        if "value_24h" in r:
+            r["value_24h"] = t["value_24h"]
+        if "value_short" in r or "value_24h" in r:
+            r["value_short"] = won_short(t["value_24h"])
+        if "high_24h" in r:
+            r["high_24h"] = price_round(t["high_24h"])
+        if "low_24h" in r:
+            r["low_24h"] = price_round(t["low_24h"])
+        return r
+
+    for key in ("candidates", "recommendations", "leaders"):
+        if isinstance(out.get(key), list):
+            out[key] = [patch(x) for x in out[key]]
+    if "symbol" in out and "price" in out:
+        out = patch(out)
+    return out
+
+
 def fetch_markets():
     raw = fetch_json(MARKET_URL, timeout=8)
     rows = []
@@ -2711,7 +2820,41 @@ def get_scan(force=False):
 
 @app.get("/api/load")
 def api_load():
-    return jsonify(get_scan(force=False))
+    payload = get_scan(force=False)
+    try:
+        ticker, fetched_at = get_live_ticker()
+    except Exception:
+        ticker, fetched_at = None, None
+    if ticker:
+        payload = apply_ticker_overlay(payload, ticker)
+        if isinstance(payload, dict):
+            ts = fetched_at or time.time()
+            payload["price_updated_at"] = ts
+            payload["price_updated_label"] = datetime.fromtimestamp(ts, KST).strftime("%H:%M:%S")
+    return jsonify(payload)
+
+
+@app.get("/api/prices")
+def api_prices():
+    """Ultra-light live prices straight from Bithumb ticker (no scan, no candles)."""
+    try:
+        ticker, fetched_at = get_live_ticker()
+    except Exception as exc:
+        return jsonify({"error": f"빗썸 시세를 불러오지 못했습니다: {exc}"}), 502
+    markets, _ = cache_get("markets")
+    names = {m["symbol"]: m["name"] for m in (markets or []) if isinstance(m, dict) and m.get("symbol")}
+    ts = fetched_at or time.time()
+    payload = {
+        "updated_at": time.time(),
+        "price_updated_at": ts,
+        "price_updated_label": datetime.fromtimestamp(ts, KST).strftime("%H:%M:%S"),
+        "count": len(ticker),
+        "prices": {sym: public_price_row(row) for sym, row in ticker.items()},
+    }
+    payload.update(build_market_live(ticker, names))
+    resp = jsonify(payload)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.get("/api/scan")
@@ -2728,6 +2871,11 @@ def api_coin(symbol):
 
     cached, _ = cache_get(f"d_{sym}", CANDLE_TTL)
     if cached and "pattern_3m" in cached:
+        try:
+            live_ticker, _ = get_live_ticker()
+            cached = apply_ticker_overlay(cached, live_ticker)
+        except Exception:
+            pass
         return jsonify(cached)
 
     scan = get_scan(force=False)
@@ -2804,6 +2952,11 @@ def api_coin(symbol):
     except Exception:
         det["pattern_3m"] = None
     payload = finalize_detail(det)
+    try:
+        live_ticker, _ = get_live_ticker()
+        payload = apply_ticker_overlay(payload, live_ticker)
+    except Exception:
+        pass
     cache_set(f"d_{sym}", payload)
     return jsonify(payload)
 

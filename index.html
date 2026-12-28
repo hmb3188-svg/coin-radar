@@ -106,10 +106,26 @@
     gap: 6px;
   }
   .hero-kicker .glyph { width: 18px; height: 18px; }
+  .hero-updated-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: baseline;
+    gap: 2px 8px;
+    min-width: 0;
+    text-align: right;
+  }
   .hero-updated {
     font-size: 12px;
     color: rgb(255 255 255 / .72);
     white-space: nowrap;
+  }
+  .hero-live {
+    font-size: 12px;
+    font-weight: 700;
+    color: rgb(134 239 172 / .95);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
   .hero-lead {
     display: flex;
@@ -731,7 +747,7 @@
         <svg class="glyph" aria-hidden="true"><use href="#glyph-trending-up"></use></svg>
         <span>빗썸 급등 레이더</span>
       </div>
-      <span class="hero-updated" id="heroUpdated">불러오는 중</span>
+      <span class="hero-updated-wrap"><span class="hero-updated" id="heroUpdated">불러오는 중</span><span class="hero-live" id="heroLive"></span></span>
     </div>
     <button class="hero-lead" id="heroLead" type="button" aria-label="1위 급등 후보 상세 보기">
       <span class="hero-title" id="heroTitle" role="heading" aria-level="1"><span class="sub">지금 1위 급등 후보</span>불러오는 중…</span>
@@ -820,6 +836,13 @@
   var patternView = sessionStorage.getItem("coin_radar_pattern_view") || "short";
   var toastTimer = null;
   var loadError = "";
+  var priceUpdatedAt = stateData && stateData.price_updated_at ? stateData.price_updated_at : 0;
+  var priceUpdatedLabel = stateData && stateData.price_updated_label ? stateData.price_updated_label : "";
+  var priceMap = null;
+  var lastPricePayload = null;
+  var pricePromise = null;
+  var priceLoop = null;
+  var PRICE_POLL_MS = 10000;
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -895,6 +918,7 @@
     var cands = (stateData && stateData.candidates) || [];
 
     $("heroUpdated").textContent = stateData && stateData.updated_label ? stateData.updated_label + " 기준" : "불러오는 중";
+    $("heroLive").textContent = priceUpdatedLabel ? "시세 " + priceUpdatedLabel : "";
 
     if (fng.value != null) {
       $("hFng").textContent = fng.value + " · " + (fng.label || "");
@@ -938,7 +962,7 @@
       $("heroLead").removeAttribute("data-sym");
     }
     if (stateData && stateData.updated_label) {
-      $("heroNote").textContent = "빗썸 KRW " + (m.total_markets || 0) + "종목 · 90초 캐시" + (stateData.stale ? " · 이전 데이터" : "");
+      $("heroNote").textContent = "빗썸 KRW " + (m.total_markets || 0) + "종목 · 시세 10초 자동 갱신 · 지표 90초 캐시" + (stateData.stale ? " · 이전 데이터" : "");
     }
   }
   function shortWon(v) {
@@ -1262,8 +1286,9 @@
       all.forEach(function (c) { byMap[c.symbol] = c; });
       var wl = watchList().map(function (w) {
         if (byMap[w.symbol]) return byMap[w.symbol];
+        var lp = priceMap && priceMap[w.symbol];
         return {
-          symbol: w.symbol, name: w.name || w.symbol, price: w.price, change_24h: w.change_24h,
+          symbol: w.symbol, name: w.name || w.symbol, price: lp ? lp.price : w.price, change_24h: lp ? lp.change_24h : w.change_24h,
           scores: { total: w.score != null ? w.score : 0 }, summary: "스캔 후보 밖의 관심 코인 · 눌러서 상세 분석",
           rank: null, pattern_match: null, is_leader: false, watchedExtra: true
         };
@@ -1319,6 +1344,7 @@
       .then(function (res) {
         if (!res.ok || res.j.error) throw new Error(res.j.error || "불러오기 실패");
         detailCache[sym] = { at: Date.now(), data: res.j };
+        patchPriceRow(res.j);
         if ($("sheetBackdrop").hidden) return;
         renderDetail(res.j);
       })
@@ -1658,6 +1684,10 @@
   function applyData(data) {
     stateData = data;
     // keep cached detail rows fresh only when their symbol still exists
+    setPriceStamp(data);
+    if (lastPricePayload && (lastPricePayload.price_updated_at || 0) >= (data.price_updated_at || 0)) {
+      applyPrices(lastPricePayload);
+    }
     render();
   }
 
@@ -1679,10 +1709,118 @@
         if (!j || !j.candidates) return;
         if (!stateData || j.updated_at !== stateData.updated_at) {
           stateData = j;
+          detailCache = {};
+          setPriceStamp(j);
+          if (lastPricePayload && (lastPricePayload.price_updated_at || 0) >= (j.price_updated_at || 0)) {
+            applyPrices(lastPricePayload);
+          }
           render();
         }
       })
       .catch(function () {});
+  }
+
+  /* ---------------- live prices: every 10s + on foreground ---------------- */
+  function setPriceStamp(j) {
+    if (!j) return;
+    if (j.price_updated_at != null && j.price_updated_at >= priceUpdatedAt) {
+      priceUpdatedAt = j.price_updated_at;
+      priceUpdatedLabel = j.price_updated_label || priceUpdatedLabel;
+    } else if (!priceUpdatedLabel && j.price_updated_label) {
+      priceUpdatedLabel = j.price_updated_label;
+    }
+  }
+
+  function patchPriceRow(obj) {
+    if (!obj || !obj.symbol || !priceMap) return;
+    var p = priceMap[obj.symbol];
+    if (!p) return;
+    obj.price = p.price;
+    obj.change_24h = p.change_24h;
+    if (obj.value_short != null && p.value_short != null) obj.value_short = p.value_short;
+    if (obj.value_24h != null && p.value_24h != null) obj.value_24h = p.value_24h;
+    if (obj.high_24h != null && p.high_24h != null) obj.high_24h = p.high_24h;
+    if (obj.low_24h != null && p.low_24h != null) obj.low_24h = p.low_24h;
+  }
+
+  function applyPrices(j) {
+    if (!j || !j.prices) return false;
+    lastPricePayload = j;
+    priceMap = j.prices;
+    setPriceStamp(j);
+    if (!stateData) return true;
+    var m = stateData.market || (stateData.market = {});
+    if (j.btc) m.btc = Object.assign({}, m.btc || {}, j.btc);
+    if (j.eth) m.eth = Object.assign({}, m.eth || {}, j.eth);
+    if (j.up_count != null) {
+      m.up_count = j.up_count;
+      m.down_count = j.down_count;
+      m.flat_count = j.flat_count;
+      m.total_markets = j.total_markets;
+      m.up_ratio = j.up_ratio;
+      m.down_ratio = j.down_ratio;
+    }
+    (stateData.candidates || []).forEach(patchPriceRow);
+    (stateData.recommendations || []).forEach(patchPriceRow);
+    (stateData.leaders || []).forEach(patchPriceRow);
+    if (searchResults) searchResults.forEach(patchPriceRow);
+    Object.keys(detailCache).forEach(function (sym) { patchPriceRow(detailCache[sym].data); });
+    if (currentDetail) patchPriceRow(currentDetail);
+    return true;
+  }
+
+  function updateSheetPrice() {
+    if (!currentDetail || $("sheetBackdrop").hidden) return;
+    var d = currentDetail;
+    var body = $("sheetBody");
+    var priceEl = body.querySelector(".sheet-price");
+    if (priceEl) priceEl.textContent = fmtPrice(d.price);
+    var chgEl = body.querySelector(".sheet-chg");
+    if (chgEl) {
+      chgEl.textContent = fmtChg(d.change_24h) + " (24h)";
+      chgEl.className = "sheet-chg " + chgCls(d.change_24h);
+    }
+    var meta = body.querySelector(".score-meta");
+    if (meta) {
+      meta.textContent = "24h 거래대금 " + (d.value_short || "-") + "원 · 거래대금 " + d.value_rank + "위 · 24h 고가 " + fmtPrice(d.high_24h) + " / 저가 " + fmtPrice(d.low_24h);
+    }
+    body.querySelectorAll(".tile").forEach(function (tile) {
+      var tk = tile.querySelector(".tk");
+      if (tk && tk.textContent === "24h 거래대금") {
+        var tv = tile.querySelector(".tv");
+        if (tv) tv.textContent = (d.value_short || "-") + "원";
+      }
+    });
+  }
+
+  function renderLive() {
+    renderHero();
+    renderRecommendations();
+    renderMain();
+    updateSheetPrice();
+  }
+
+  function fetchPrices() {
+    if (document.visibilityState !== "visible") return Promise.resolve(false);
+    if (pricePromise) return pricePromise;
+    pricePromise = fetch("api/prices", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        pricePromise = null;
+        if (!j || j.error || !j.prices) return false;
+        applyPrices(j);
+        if (stateData) renderLive();
+        return true;
+      })
+      .catch(function () { pricePromise = null; return false; });
+    return pricePromise;
+  }
+
+  function startPriceLoop() {
+    if (priceLoop) clearInterval(priceLoop);
+    priceLoop = setInterval(function () {
+      if (document.visibilityState === "visible") fetchPrices();
+    }, PRICE_POLL_MS);
   }
 
   var rescanBtn = $("rescanBtn");
@@ -1691,14 +1829,17 @@
     rescanBtn.disabled = true;
     rescanBtn.classList.add("busy");
     rescanBtn.querySelector("span").textContent = "재스캔 중…";
-    fetch("api/scan?refresh=1")
+    fetchPrices()
+      .then(function () { return fetch("api/scan?refresh=1"); })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (j && j.candidates && j.candidates.length) {
           stateData = j;
           detailCache = {};
+          setPriceStamp(j);
           render();
           showToast("재스캔 완료 · " + (j.updated_label || "") + " 기준");
+          fetchPrices();
         } else {
           showToast("재스캔에 실패했어요. 잠시 후 다시 시도해 주세요.");
         }
@@ -1809,12 +1950,17 @@
   });
 
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible") refreshSilently();
+    if (document.visibilityState === "visible") {
+      fetchPrices();
+      refreshSilently();
+    }
   });
 
   /* ---------------- boot ---------------- */
   render();
   if (!stateData) loadInitial();
+  startPriceLoop();
+  fetchPrices();
 })();
 </script>
 <script>

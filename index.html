@@ -1,0 +1,1828 @@
+<!DOCTYPE html>
+<html lang="ko" data-wide>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>코인 급등 레이더</title>
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#14181F">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="코인레이더">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<style>
+  :root {
+    --ground: #F6F7F9;
+    --card: #FFFFFF;
+    --fill: #F3F4F6;
+    --track: #E6E8EC;
+    --text: #111214;
+    --quiet: #6B7078;
+    --faint: #9AA0A8;
+    --key: #000000;
+    --on-key: #FFFFFF;
+    --up: #D92D20;
+    --down: #1D4ED8;
+    --amber: #B45309;
+    --green: #15803D;
+    --violet: #6D28D9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground: #101114;
+      --card: #1B1D22;
+      --fill: rgb(255 255 255 / .07);
+      --track: rgb(255 255 255 / .14);
+      --text: #F4F5F7;
+      --quiet: #B6BAC4;
+      --faint: #7E8490;
+      --key: #F4F5F7;
+      --on-key: #111214;
+      --up: #F87171;
+      --down: #60A5FA;
+      --amber: #FBBF24;
+      --green: #4ADE80;
+      --violet: #C4B5FD;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { max-width: 100%; }
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--text);
+    font-family: Pretendard, system-ui, -apple-system, sans-serif;
+    font-variant-numeric: tabular-nums;
+    word-break: keep-all;
+    overflow-wrap: break-word;
+    -webkit-tap-highlight-color: transparent;
+    padding: 16px 16px calc(28px + env(safe-area-inset-bottom));
+    line-height: 1.4;
+  }
+  button { font-family: inherit; color: inherit; }
+  .wrap {
+    max-width: 920px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+  svg.glyph {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    vertical-align: middle;
+  }
+  .up { color: var(--up); }
+  .down { color: var(--down); }
+  .quiet { color: var(--quiet); }
+
+  /* ---------- hero ---------- */
+  .hero {
+    background: linear-gradient(135deg, #14181F 0%, #1C2736 55%, #34245C 100%);
+    color: #FFFFFF;
+    border-radius: 20px;
+    padding: 20px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .hero-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .hero-kicker {
+    font-size: 13px;
+    color: rgb(255 255 255 / .78);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .hero-kicker .glyph { width: 18px; height: 18px; }
+  .hero-updated {
+    font-size: 12px;
+    color: rgb(255 255 255 / .72);
+    white-space: nowrap;
+  }
+  .hero-lead {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    background: none;
+    border: 0;
+    padding: 0;
+    text-align: left;
+    cursor: pointer;
+    color: #FFFFFF;
+    transition: transform 120ms ease-out;
+  }
+  .hero-lead:active { transform: scale(.985); }
+  .hero-title {
+    display: block;
+    margin: 0;
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 1.16;
+    letter-spacing: -0.02em;
+    text-wrap: balance;
+  }
+  .hero-title .sub { display: block; font-size: 13px; font-weight: 500; color: rgb(255 255 255 / .72); letter-spacing: 0; margin-bottom: 4px; }
+  .hero-score {
+    flex-shrink: 0;
+    font-size: 30px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1;
+  }
+  .hero-score .u { font-size: 13px; font-weight: 500; color: rgb(255 255 255 / .72); margin-left: 2px; }
+  .hero-sub {
+    margin: 0;
+    font-size: 14px;
+    color: rgb(255 255 255 / .82);
+    line-height: 1.45;
+  }
+  .hero-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .hero-fill {
+    background: rgb(255 255 255 / .12);
+    border-radius: 12px;
+    padding: 10px 11px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .hero-fill .k {
+    font-size: 11.5px;
+    color: rgb(255 255 255 / .72);
+    white-space: nowrap;
+  }
+  .hero-fill .v {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+  }
+  .hero-fill .s {
+    font-size: 11.5px;
+    color: rgb(255 255 255 / .74);
+    line-height: 1.3;
+  }
+  .hero-fill .v .hup { color: #FFA29C; }
+  .hero-fill .v .hdn { color: #93C5FD; }
+  .breadth-bar {
+    display: flex;
+    height: 4px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgb(255 255 255 / .2);
+    margin-top: 3px;
+  }
+  .breadth-bar i { display: block; height: 100%; }
+  .breadth-bar .bu { background: #FF7B72; }
+  .breadth-bar .bd { background: #7FB2FF; }
+  .hero-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+  .hero-note {
+    font-size: 12px;
+    color: rgb(255 255 255 / .72);
+  }
+  .btn-hero {
+    appearance: none;
+    border: none;
+    background: #FFFFFF;
+    color: #111214;
+    border-radius: 999px;
+    min-height: 44px;
+    padding: 0 16px;
+    font-size: 14px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: transform 120ms ease-out, opacity 120ms ease-out;
+  }
+  .btn-hero:active { transform: scale(.97); }
+  .btn-hero[disabled] { opacity: .65; }
+  .btn-hero .glyph { width: 18px; height: 18px; }
+  .btn-hero.busy .glyph { animation: spin 900ms linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ---------- controls ---------- */
+  .controls {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+  .search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .search-icon {
+    position: absolute;
+    left: 14px;
+    color: var(--quiet);
+    pointer-events: none;
+  }
+  .search-input {
+    appearance: none;
+    width: 100%;
+    height: 48px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--text);
+    padding: 0 48px 0 44px;
+    font-family: inherit;
+    font-size: 15px;
+  }
+  .search-input::placeholder { color: var(--faint); }
+  .search-input:focus { outline: 2px solid var(--key); outline-offset: -2px; }
+  .search-input::-webkit-search-cancel-button { display: none; }
+  .clear-btn {
+    position: absolute;
+    right: 2px;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    background: none;
+    color: var(--quiet);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    border-radius: 999px;
+  }
+  .clear-btn.show { display: inline-flex; }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+    padding: 2px 0;
+  }
+  .chip {
+    appearance: none;
+    border: 0;
+    flex: 0 0 auto;
+    height: 44px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: transform 120ms ease-out, background 150ms ease-out, color 150ms ease-out;
+  }
+  .chip:active { transform: scale(.97); }
+  .chip.active { background: var(--key); color: var(--on-key); }
+  .chip .chip-n { font-size: 12px; font-weight: 500; opacity: .62; }
+
+  /* ---------- cards and lists ---------- */
+  main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .card {
+    background: var(--card);
+    border-radius: 20px;
+    padding: 16px 14px;
+    min-width: 0;
+  }
+  .card-head {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 0 4px 10px;
+  }
+  .card-title { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; text-wrap: balance; }
+  .card-sub { font-size: 12.5px; color: var(--quiet); }
+  .card-note {
+    margin: 10px 4px 0;
+    font-size: 12.5px;
+    color: var(--quiet);
+    line-height: 1.45;
+  }
+  .list { display: flex; flex-direction: column; gap: 2px; }
+  .row {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    padding: 12px 4px;
+    border-radius: 12px;
+    cursor: pointer;
+    min-height: 64px;
+    transition: transform 120ms ease-out, background 150ms ease-out;
+  }
+  .row:active { transform: scale(.985); background: var(--fill); }
+  .row:focus-visible { outline: 2px solid var(--key); outline-offset: -2px; }
+  .rank {
+    width: 20px;
+    flex-shrink: 0;
+    padding-top: 2px;
+    text-align: center;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--quiet);
+  }
+  .rank.top { color: var(--text); font-weight: 700; }
+  .row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .row-line1 { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+  .coin-name { font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
+  .coin-sym { font-size: 12.5px; font-weight: 600; color: var(--quiet); letter-spacing: .01em; }
+  .row-line2 { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .price { font-size: 14px; font-weight: 600; }
+  .change { font-size: 13.5px; font-weight: 700; white-space: nowrap; }
+  .row-summary { font-size: 12px; color: var(--quiet); }
+  .pattern-badge {
+    margin-top: 5px;
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 5px;
+    align-self: flex-start;
+    padding: 4px 9px 4px 7px;
+    border-radius: 12px;
+    background: var(--fill);
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text);
+    max-width: 100%;
+  }
+  .pattern-badge .glyph { width: 14px; height: 14px; margin-top: 1px; color: var(--quiet); }
+  .pattern-badge b { font-weight: 700; }
+  .pattern-badge.leader .glyph { color: var(--amber); }
+  .pattern-badge.three .glyph { color: var(--violet); }
+  .pattern-badge.hot { background: var(--fill); }
+  .row-side {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .row-side .star-btn {
+    width: 40px;
+    height: 44px;
+  }
+  .star-btn {
+    appearance: none;
+    border: 0;
+    background: none;
+    width: 44px;
+    height: 44px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--faint);
+    cursor: pointer;
+    transition: transform 120ms ease-out, color 150ms ease-out, background 150ms ease-out;
+  }
+  .star-btn:active { transform: scale(.94); }
+  .star-btn.on { color: var(--amber); background: var(--fill); }
+  .score-box {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+    padding-right: 6px;
+  }
+  .score-num { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; line-height: 1; }
+  .score-num .u { font-size: 11px; font-weight: 500; color: var(--quiet); margin-left: 1px; }
+  .meter {
+    width: 46px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--track);
+    overflow: hidden;
+  }
+  .meter i { display: block; height: 100%; border-radius: 999px; background: var(--key); }
+  .empty { padding: 30px 14px; text-align: center; color: var(--quiet); font-size: 14px; line-height: 1.5; }
+
+  /* ---------- leader cards ---------- */
+  .leader-list { display: flex; flex-direction: column; gap: 8px; }
+  .leader {
+    background: var(--fill);
+    border-radius: 12px;
+    padding: 12px 12px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .leader-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .leader-id { font-size: 14.5px; font-weight: 700; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+  .leader-id .coin-sym { font-weight: 600; }
+  .leader-gain { font-size: 14px; font-weight: 700; white-space: nowrap; }
+  .leader-gain span { font-size: 11.5px; font-weight: 500; color: var(--quiet); margin-left: 2px; }
+  .leader-window { font-size: 12px; color: var(--quiet); line-height: 1.4; }
+  .leader-mid { display: flex; align-items: center; gap: 10px; }
+  .spark-wrap { flex-shrink: 0; display: flex; flex-direction: column; gap: 2px; align-items: center; }
+  .spark-wrap .cap { font-size: 10.5px; color: var(--quiet); }
+  svg.spark { display: block; max-width: 100%; height: auto; }
+  .traits { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }
+  .trait {
+    font-size: 11.5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--text);
+    line-height: 1.4;
+  }
+
+  /* ---------- surge recommendations ---------- */
+  .rec-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .rec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 4px; }
+  .rec-title { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.25; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .rec-title .glyph { width: 22px; height: 22px; color: var(--amber); flex-shrink: 0; }
+  .rec-sub { font-size: 12px; color: var(--quiet); white-space: nowrap; flex-shrink: 0; }
+  .rec-list { display: flex; flex-direction: column; gap: 10px; }
+  .rec-card {
+    appearance: none; border: 0; width: 100%; text-align: left; font: inherit; color: inherit;
+    background: var(--card); border-radius: 20px; padding: 14px 14px 13px;
+    display: flex; flex-direction: column; gap: 8px; min-width: 0; cursor: pointer;
+    transition: transform 120ms ease-out, background 150ms ease-out;
+  }
+  .rec-card:active { transform: scale(.985); }
+  .rec-card:focus-visible { outline: 2px solid var(--key); outline-offset: 2px; }
+  .rec-card.rank1 { box-shadow: inset 0 0 0 1.5px var(--amber); }
+  .rec-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .rec-rank {
+    width: 26px; height: 26px; border-radius: 999px; flex-shrink: 0;
+    background: var(--key); color: var(--on-key);
+    font-size: 13px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .rec-card.rank2 .rec-rank, .rec-card.rank3 .rec-rank { background: var(--track); color: var(--text); }
+  .rec-badge { font-size: 12px; font-weight: 700; padding: 4px 9px; border-radius: 999px; background: var(--fill); color: var(--text); white-space: nowrap; }
+  .rec-badge.strong { background: var(--key); color: var(--on-key); }
+  .rec-badge[data-badge="패턴 유사"] { color: var(--violet); }
+  .rec-badge[data-badge="돌파 유망"] { color: var(--amber); }
+  .rec-badge[data-badge="바닥 반등"] { color: var(--green); }
+  .rec-pick { margin-left: auto; font-size: 11.5px; color: var(--quiet); white-space: nowrap; display: inline-flex; align-items: baseline; gap: 3px; }
+  .rec-pick b { font-size: 21px; font-weight: 800; letter-spacing: -0.02em; color: var(--text); line-height: 1; }
+  .rec-name-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .rec-name { font-size: 18px; font-weight: 800; letter-spacing: -0.02em; }
+  .rec-name .coin-sym { font-size: 12.5px; }
+  .rec-price-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .rec-price { font-size: 15px; font-weight: 700; }
+  .rec-headline { margin: 0; font-size: 14.5px; font-weight: 600; line-height: 1.45; color: var(--text); }
+  .rec-sim { display: flex; align-items: flex-start; gap: 5px; font-size: 12.5px; color: var(--quiet); line-height: 1.4; }
+  .rec-sim .glyph { width: 15px; height: 15px; margin-top: 1px; color: var(--amber); flex-shrink: 0; }
+  .rec-sim.three .glyph { color: var(--violet); }
+  .rec-sim b { color: var(--text); font-weight: 700; }
+  .rec-levels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .rec-level { background: var(--fill); border-radius: 12px; padding: 8px 10px; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .rec-level .k { font-size: 11.5px; color: var(--quiet); }
+  .rec-level .v { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .rec-level .s { font-size: 11px; color: var(--quiet); line-height: 1.35; }
+  .rec-risk { margin: 0; display: flex; align-items: flex-start; gap: 5px; font-size: 12px; color: var(--quiet); line-height: 1.45; }
+  .rec-risk .glyph { width: 15px; height: 15px; margin-top: 1px; color: var(--amber); flex-shrink: 0; }
+  .rec-foot { margin: 0 4px; font-size: 12px; color: var(--quiet); line-height: 1.5; }
+  .rec-detail-top { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; }
+  .rec-detail-score { margin-left: auto; font-size: 12px; color: var(--quiet); white-space: nowrap; }
+  .rec-detail-score b { font-size: 17px; font-weight: 800; color: var(--text); margin-left: 3px; }
+  .rec-basis { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .rec-basis li { display: flex; gap: 6px; font-size: 13px; line-height: 1.45; }
+  .rec-basis .glyph { width: 16px; height: 16px; margin-top: 1px; color: var(--green); flex-shrink: 0; }
+  .rec-detail .rec-risk { margin-top: 8px; }
+
+  /* ---------- detail sheet ---------- */
+  .sheet-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgb(0 0 0 / .48);
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+  }
+  .sheet-backdrop[hidden] { display: none; }
+  .sheet {
+    width: 100%;
+    max-width: 640px;
+    max-height: 92vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--ground);
+    border-radius: 24px 24px 0 0;
+    padding: 14px 14px calc(22px + env(safe-area-inset-bottom));
+    box-shadow: 0 -8px 28px rgb(0 0 0 / .2);
+    animation: sheetUp 200ms ease-out;
+  }
+  @keyframes sheetUp { from { transform: translateY(24px); opacity: .4; } to { transform: none; opacity: 1; } }
+  @media (min-width: 720px) {
+    .sheet-backdrop { align-items: center; padding: 24px; }
+    .sheet { border-radius: 24px; max-height: 88vh; box-shadow: 0 8px 28px rgb(0 0 0 / .24); }
+  }
+  .sheet-body { display: flex; flex-direction: column; gap: 12px; }
+  .sheet-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 2px 2px 0; }
+  .sheet-title { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; text-wrap: balance; }
+  .sheet-title .coin-sym { font-size: 13px; font-weight: 600; margin-left: 4px; }
+  .sheet-price-row { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+  .sheet-price { font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+  .sheet-chg { font-size: 14px; font-weight: 700; }
+  .sheet-tools { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .icon-btn {
+    appearance: none;
+    border: 0;
+    background: var(--card);
+    width: 44px;
+    height: 44px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text);
+    cursor: pointer;
+    transition: transform 120ms ease-out, background 150ms ease-out, color 150ms ease-out;
+  }
+  .icon-btn:active { transform: scale(.94); }
+  .icon-btn.star.on { color: var(--amber); background: var(--fill); }
+
+  .score-card { display: flex; align-items: center; gap: 14px; }
+  .score-big { display: flex; align-items: baseline; gap: 3px; flex-shrink: 0; }
+  .score-big b { font-size: 40px; font-weight: 700; letter-spacing: -0.03em; line-height: 1; }
+  .score-big span { font-size: 12px; color: var(--quiet); }
+  .score-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .grade { font-size: 15px; font-weight: 700; }
+  .score-meta { font-size: 12.5px; color: var(--quiet); line-height: 1.4; }
+
+  .seg-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex;
+    background: var(--fill);
+    border-radius: 999px;
+    padding: 3px;
+    gap: 2px;
+  }
+  .seg button {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    height: 38px;
+    min-width: 64px;
+    padding: 0 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--quiet);
+    cursor: pointer;
+    transition: background 150ms ease-out, color 150ms ease-out;
+  }
+  .seg button.active { background: var(--key); color: var(--on-key); }
+  .seg button .seg-n { font-size: 11px; font-weight: 500; opacity: .62; margin-left: 3px; }
+  .pat-toggle { padding: 0 2px; }
+  .pat-toggle .seg button { min-width: 0; padding: 0 12px; font-size: 13px; }
+  .leader-type {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--violet);
+    white-space: nowrap;
+  }
+  .chart-cap { font-size: 12px; color: var(--quiet); }
+  .chart-wrap { margin-top: 8px; }
+  svg.chart-svg { width: 100%; height: auto; display: block; }
+  .chart-foot {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--quiet);
+    margin-top: 2px;
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 8px; font-size: 12px; color: var(--quiet); }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .lg { display: inline-block; width: 16px; height: 0; border-top: 2.5px solid currentColor; border-radius: 2px; vertical-align: middle; }
+  .lg.cur { border-color: var(--key); }
+  .lg.lead { border-top-style: dashed; border-color: var(--amber); }
+  .lg.ema5 { border-color: var(--amber); }
+  .lg.ema20 { border-color: var(--violet); }
+  .lg.bb { border-top-style: dashed; border-color: var(--faint); }
+  .lg.vol-up { border-color: var(--up); }
+  .lg.vol-dn { border-color: var(--down); }
+
+  .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .tile {
+    background: var(--fill);
+    border-radius: 12px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .tile .tk { font-size: 12px; color: var(--quiet); }
+  .tile .tv { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.25; }
+  .tile .ts { font-size: 11.5px; color: var(--quiet); line-height: 1.35; }
+
+  .bar-item { display: flex; flex-direction: column; gap: 5px; }
+  .bar-item + .bar-item { margin-top: 12px; }
+  .bar-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .bar-label { font-size: 14px; font-weight: 600; }
+  .bar-score { font-size: 13px; font-weight: 700; white-space: nowrap; }
+  .bar-score span { color: var(--quiet); font-weight: 500; font-size: 12px; }
+  .bar-track { height: 6px; border-radius: 999px; background: var(--track); overflow: hidden; }
+  .bar-track i { display: block; height: 100%; border-radius: 999px; background: var(--key); }
+  .bar-detail { font-size: 12px; color: var(--quiet); line-height: 1.4; }
+
+  .pm-headline {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.4;
+    letter-spacing: -0.01em;
+  }
+  .pm-headline .glyph { color: var(--amber); margin-top: 2px; }
+  .pm-metrics { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .pm-metric { font-size: 11.5px; padding: 3px 8px; border-radius: 999px; background: var(--fill); color: var(--quiet); }
+  .pm-metric b { color: var(--text); font-weight: 700; }
+  .sig-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .sig-list li { display: flex; gap: 8px; font-size: 13.5px; line-height: 1.45; }
+  .sig-list .glyph { width: 18px; height: 18px; margin-top: 1px; color: var(--green); flex-shrink: 0; }
+  .sig-list b { font-weight: 700; display: block; }
+  .sig-list span { color: var(--quiet); font-size: 12.5px; }
+
+  .list-plain { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 9px; }
+  .list-plain li { display: flex; gap: 8px; font-size: 14px; line-height: 1.45; }
+  .list-plain .glyph { width: 18px; height: 18px; margin-top: 2px; flex-shrink: 0; color: var(--quiet); }
+  .list-plain.risk .glyph { color: var(--amber); }
+  .list-plain.risk li { color: var(--text); }
+
+  .sheet-loading { padding: 40px 12px; text-align: center; color: var(--quiet); font-size: 14px; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .spinner {
+    width: 24px; height: 24px; border-radius: 50%;
+    border: 2.5px solid var(--track); border-top-color: var(--key);
+    animation: spin 800ms linear infinite;
+  }
+  .disclaimer {
+    background: var(--card);
+    border-radius: 16px;
+    padding: 14px 16px;
+    font-size: 12.5px;
+    color: var(--quiet);
+    line-height: 1.55;
+    display: flex;
+    gap: 8px;
+  }
+  .disclaimer .glyph { width: 18px; height: 18px; margin-top: 1px; flex-shrink: 0; color: var(--faint); }
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(20px + env(safe-area-inset-bottom));
+    transform: translateX(-50%) translateY(8px);
+    background: var(--key);
+    color: var(--on-key);
+    padding: 11px 16px;
+    border-radius: 999px;
+    font-size: 13.5px;
+    font-weight: 600;
+    z-index: 90;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 160ms ease-out, transform 160ms ease-out;
+    max-width: calc(100vw - 32px);
+    text-align: center;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%); }
+
+  @media (max-width: 380px) {
+    .hero { padding: 16px; }
+    .hero-title { font-size: 24px; }
+    .hero-fill .v { font-size: 13.5px; }
+    .hero-stats { gap: 6px; }
+  }
+  @media (min-width: 760px) {
+    .hero { padding: 24px; }
+    .hero-stats { gap: 10px; }
+    .card { padding: 18px 16px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="hero" aria-label="시장 요약">
+    <div class="hero-top">
+      <div class="hero-kicker">
+        <svg class="glyph" aria-hidden="true"><use href="#glyph-trending-up"></use></svg>
+        <span>빗썸 급등 레이더</span>
+      </div>
+      <span class="hero-updated" id="heroUpdated">불러오는 중</span>
+    </div>
+    <button class="hero-lead" id="heroLead" type="button" aria-label="1위 급등 후보 상세 보기">
+      <span class="hero-title" id="heroTitle" role="heading" aria-level="1"><span class="sub">지금 1위 급등 후보</span>불러오는 중…</span>
+      <span class="hero-score" id="heroScore"></span>
+    </button>
+    <p class="hero-sub" id="heroSub">빗썸 KRW 마켓의 시세·거래대금·캔들·시장 심리를 종합해 급등 가능성 후보를 추려 드려요.</p>
+    <div class="hero-stats">
+      <div class="hero-fill">
+        <span class="k">공포·탐욕 지수</span>
+        <span class="v" id="hFng">-</span>
+        <span class="s" id="hFngSub">-</span>
+      </div>
+      <div class="hero-fill">
+        <span class="k">비트코인 (BTC)</span>
+        <span class="v" id="hBtc">-</span>
+        <span class="s" id="hBtcSub">-</span>
+      </div>
+      <div class="hero-fill">
+        <span class="k">상승 / 하락</span>
+        <span class="v" id="hBreadth">-</span>
+        <span class="breadth-bar" aria-hidden="true"><i class="bu" id="hBarUp" style="width:0%"></i><i class="bd" id="hBarDown" style="width:0%"></i></span>
+      </div>
+    </div>
+    <div class="hero-actions">
+      <span class="hero-note" id="heroNote">열 때마다 자동 갱신 · 90초 캐시</span>
+      <button class="btn-hero" id="rescanBtn" type="button">
+        <svg class="glyph" aria-hidden="true"><use href="#glyph-rotate-ccw"></use></svg>
+        <span>실시간 재스캔</span>
+      </button>
+    </div>
+  </section>
+
+  <section class="rec-section" id="recSection" aria-label="오늘의 급등 예상 추천 TOP 3"></section>
+
+  <section class="controls" aria-label="검색과 필터">
+    <div class="search-wrap">
+      <svg class="glyph search-icon" aria-hidden="true"><use href="#glyph-search"></use></svg>
+      <input id="searchInput" class="search-input" type="search" enterkeyhint="search" autocomplete="off" placeholder="전체 코인 검색 (예: 비트코인, XRP, SOL)" aria-label="코인 검색">
+      <button id="clearSearch" class="clear-btn" type="button" aria-label="검색어 지우기">
+        <svg class="glyph" aria-hidden="true"><use href="#glyph-x"></use></svg>
+      </button>
+    </div>
+    <div class="chips" id="filterChips" role="tablist" aria-label="후보 필터"></div>
+  </section>
+
+  <main id="main"></main>
+
+  <footer class="disclaimer">
+    <svg class="glyph" aria-hidden="true"><use href="#glyph-info"></use></svg>
+    <span>본 정보는 기술적 지표 기반 참고 자료이며, 투자 판단과 책임은 본인에게 있습니다. 빗썸 공개 시세·캔들 데이터와 공포·탐욕 지수를 90초 캐시로 분석한 것으로, 투자 권유가 아닙니다.</span>
+  </footer>
+</div>
+
+<div class="sheet-backdrop" id="sheetBackdrop" hidden>
+  <article class="sheet" id="sheet" role="dialog" aria-modal="true" aria-label="코인 상세 분석">
+    <div id="sheetBody"></div>
+  </article>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var TABS = [
+    { id: "rec", label: "급등 추천 TOP" },
+    { id: "top", label: "종합 급등 TOP" },
+    { id: "volume", label: "거래량 폭발" },
+    { id: "momentum", label: "보조지표 반등" },
+    { id: "pattern", label: "급등 유사패턴" },
+    { id: "watch", label: "관심 코인" }
+  ];
+  var WATCH_PREFIX = "coin_watch_";
+
+  var stateData = window.initialData || null;
+  var activeTab = sessionStorage.getItem("coin_radar_tab") || "rec";
+  if (!TABS.some(function (t) { return t.id === activeTab; })) activeTab = "rec";
+  var query = "";
+  var searchResults = null;
+  var searchSeq = 0;
+  var searchTimer = null;
+  var detailCache = {};
+  var currentDetail = null;
+  var chartTf = "hourly";
+  var patternView = sessionStorage.getItem("coin_radar_pattern_view") || "short";
+  var toastTimer = null;
+  var loadError = "";
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[c];
+    });
+  }
+  function num(v, digits) {
+    if (v == null || isNaN(v)) return "-";
+    return Number(v).toLocaleString("ko-KR", { minimumFractionDigits: 0, maximumFractionDigits: digits == null ? 2 : digits });
+  }
+  function fmtPrice(p) {
+    if (p == null) return "-";
+    var d = p >= 1000 ? 0 : p >= 100 ? 2 : p >= 1 ? 3 : p >= 0.01 ? 4 : 8;
+    return Number(p).toLocaleString("ko-KR", { maximumFractionDigits: d }) + "원";
+  }
+  function fmtChg(ch) {
+    if (ch == null || isNaN(ch)) return "-";
+    var a = Math.abs(Number(ch));
+    if (ch > 0) return "▲ " + a.toFixed(2) + "%";
+    if (ch < 0) return "▼ " + a.toFixed(2) + "%";
+    return "0.00%";
+  }
+  function chgCls(ch) { return ch > 0 ? "up" : ch < 0 ? "down" : "quiet"; }
+  function fmtSigned(v, d) {
+    if (v == null || isNaN(v)) return "-";
+    var x = Number(v);
+    return (x > 0 ? "+" : "") + x.toFixed(d == null ? 1 : d);
+  }
+
+  /* ---------------- watch (localStorage, one key per symbol) ---------------- */
+  function isWatched(sym) { return localStorage.getItem(WATCH_PREFIX + sym) !== null; }
+  function watchList() {
+    var out = [];
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (k && k.indexOf(WATCH_PREFIX) === 0) {
+        try { out.push(JSON.parse(localStorage.getItem(k))); } catch (e) {}
+      }
+    }
+    return out;
+  }
+  function toggleWatch(sym, payload) {
+    var key = WATCH_PREFIX + sym;
+    if (localStorage.getItem(key) !== null) {
+      localStorage.removeItem(key);
+      showToast(payload.name + " 관심 코인 해제");
+    } else {
+      localStorage.setItem(key, JSON.stringify(payload));
+      showToast(payload.name + " 관심 코인에 저장");
+    }
+    render();
+    if (currentDetail && currentDetail.symbol === sym) {
+      var b = document.querySelector(".icon-btn.star");
+      if (b) { b.classList.toggle("on", isWatched(sym)); b.setAttribute("aria-pressed", isWatched(sym) ? "true" : "false"); }
+    }
+  }
+
+  function showToast(msg) {
+    var el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2400);
+  }
+
+  /* ---------------- hero ---------------- */
+  function renderHero() {
+    var m = (stateData && stateData.market) || {};
+    var fng = m.fng || {};
+    var btc = m.btc;
+    var cands = (stateData && stateData.candidates) || [];
+
+    $("heroUpdated").textContent = stateData && stateData.updated_label ? stateData.updated_label + " 기준" : "불러오는 중";
+
+    if (fng.value != null) {
+      $("hFng").textContent = fng.value + " · " + (fng.label || "");
+      var diff = fng.prev_value != null ? fng.value - fng.prev_value : null;
+      $("hFngSub").textContent = fng.prev_value != null
+        ? "전일 " + fng.prev_value + (diff === 0 ? " (보합)" : diff > 0 ? " (+" + diff + ")" : " (" + diff + ")")
+        : (fng.classification || "");
+    } else {
+      $("hFng").textContent = "-";
+      $("hFngSub").textContent = "지수 정보 없음";
+    }
+    if (btc) {
+      $("hBtc").textContent = fmtPrice(btc.price);
+      $("hBtcSub").innerHTML = '<span class="' + (btc.change_24h >= 0 ? "hup" : "hdn") + '">' + fmtChg(btc.change_24h) + "</span> · 거래대금 " + shortWon(btc.value_24h);
+    } else {
+      $("hBtc").textContent = "-";
+      $("hBtcSub").textContent = "-";
+    }
+    var up = m.up_count || 0, down = m.down_count || 0;
+    $("hBreadth").textContent = up + " / " + down;
+    $("hBarUp").style.width = Math.round((m.up_ratio || 0) * 100) + "%";
+    $("hBarDown").style.width = Math.round((m.down_ratio || 0) * 100) + "%";
+
+    var recs = (stateData && stateData.recommendations) || [];
+    var topRec = recs.length ? recs[0] : null;
+    var top = cands.length ? cands[0] : null;
+    if (topRec) {
+      $("heroTitle").innerHTML = '<span class="sub">오늘의 급등 추천 1순위</span>' + esc(topRec.name) + " · " + esc(topRec.symbol);
+      $("heroScore").innerHTML = Math.round(topRec.pick_score) + '<span class="u">점</span>';
+      $("heroSub").textContent = topRec.badge + " · " + topRec.headline;
+      $("heroLead").setAttribute("data-sym", topRec.symbol);
+    } else if (top) {
+      $("heroTitle").innerHTML = '<span class="sub">지금 1위 급등 후보</span>' + esc(top.name) + " · " + esc(top.symbol);
+      $("heroScore").innerHTML = Math.round(top.scores.total) + '<span class="u">점</span>';
+      $("heroSub").textContent = top.summary + " · " + top.scores.grade;
+      $("heroLead").setAttribute("data-sym", top.symbol);
+    } else {
+      $("heroTitle").innerHTML = '<span class="sub">지금 1위 급등 후보</span>' + (stateData ? "후보 없음" : "불러오는 중…");
+      $("heroScore").innerHTML = "";
+      $("heroSub").textContent = stateData ? "표시할 급등 후보가 없습니다." : "빗썸 KRW 마켓의 시세·거래대금·캔들·시장 심리를 종합해 급등 가능성 후보를 추려 드려요.";
+      $("heroLead").removeAttribute("data-sym");
+    }
+    if (stateData && stateData.updated_label) {
+      $("heroNote").textContent = "빗썸 KRW " + (m.total_markets || 0) + "종목 · 90초 캐시" + (stateData.stale ? " · 이전 데이터" : "");
+    }
+  }
+  function shortWon(v) {
+    if (v == null) return "-";
+    v = Number(v);
+    if (v >= 1e12) return (v / 1e12).toFixed(1) + "조";
+    if (v >= 1e8) return (v >= 1e10 ? Math.round(v / 1e8).toLocaleString("ko-KR") : (v / 1e8).toFixed(1)) + "억";
+    if (v >= 1e4) return Math.round(v / 1e4).toLocaleString("ko-KR") + "만";
+    return Math.round(v).toLocaleString("ko-KR");
+  }
+
+  /* ---------------- surge recommendations (TOP 3) ---------------- */
+  function recFor(sym) {
+    var rs = (stateData && stateData.recommendations) || [];
+    for (var i = 0; i < rs.length; i++) if (rs[i].symbol === sym) return rs[i];
+    return null;
+  }
+  function recBadgeHtml(r) {
+    return '<span class="rec-badge' + (r.badge === "강력 추천" ? " strong" : "") + '" data-badge="' + esc(r.badge) + '">' + esc(r.badge) + '</span>';
+  }
+  function recSimHtml(r) {
+    if (!r.pattern_label) return "";
+    return '<div class="rec-sim"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg><span>닮은 급등주 · <b>' + esc(r.pattern_label) + '</b></span></div>';
+  }
+  function recSim3Html(r) {
+    if (!r.pattern_3m_label || r.similarity_3m == null || r.similarity_3m < 45) return "";
+    return '<div class="rec-sim three"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg><span>과거 3개월 사례 · <b>' + esc(r.pattern_3m_label) + '</b></span></div>';
+  }
+  function recLevelsHtml(r) {
+    function lv(k, price, basis, pct) {
+      return '<div class="rec-level"><span class="k">' + k + '</span><span class="v">' + fmtPrice(price) + '</span>' +
+        '<span class="s">' + esc(basis || "") + (pct != null ? " · " + fmtSigned(pct, 1) + "%" : "") + '</span></div>';
+    }
+    return '<div class="rec-levels">' + lv("참고 지지선", r.support_price, r.support_basis, r.support_pct) +
+      lv("참고 목표선", r.target_price, r.target_basis, r.target_pct) + '</div>';
+  }
+  function recCardHtml(r) {
+    return '<div class="rec-card rank' + r.rank + '" role="button" tabindex="0" data-rec-sym="' + esc(r.symbol) + '" aria-label="' + r.rank + '위 ' + esc(r.name) + ' ' + esc(r.badge) + ' — 상세 분석 보기">' +
+      '<div class="rec-top"><span class="rec-rank">' + r.rank + '</span>' + recBadgeHtml(r) +
+        '<span class="rec-pick"><b>' + Number(r.pick_score).toFixed(1) + '</b>점</span></div>' +
+      '<div class="rec-name-row"><span class="rec-name">' + esc(r.name) + ' <span class="coin-sym">' + esc(r.symbol) + '</span></span></div>' +
+      '<div class="rec-price-row"><span class="rec-price">' + fmtPrice(r.price) + '</span><span class="change ' + chgCls(r.change_24h) + '">' + fmtChg(r.change_24h) + ' (24h)</span></div>' +
+      '<p class="rec-headline">' + esc(r.headline) + '</p>' +
+      recSimHtml(r) +
+      recSim3Html(r) +
+      recLevelsHtml(r) +
+      '<p class="rec-risk"><svg class="glyph" aria-hidden="true"><use href="#glyph-alert-circle"></use></svg><span>' + esc(r.risk_note || "") + '</span></p>' +
+    '</div>';
+  }
+  function renderRecommendations() {
+    var el = $("recSection");
+    if (!el) return;
+    var recs = (stateData && stateData.recommendations) || [];
+    var head = '<div class="rec-head"><h2 class="rec-title"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>오늘의 급등 예상 추천 TOP 3</h2>' +
+      '<span class="rec-sub">' + (stateData && stateData.updated_label ? esc(stateData.updated_label) + " 기준" : "") + '</span></div>';
+    if (!stateData) {
+      el.innerHTML = head + '<div class="card"><div class="sheet-loading"><span class="spinner"></span>급등 예상 추천을 계산하는 중…</div></div>';
+      return;
+    }
+    if (!recs.length) {
+      el.innerHTML = head + '<div class="card"><div class="empty">지금은 급등 초입 조건을 충족하는 추천 종목이 없습니다. 잠시 후 실시간 재스캔해 보세요.</div></div>';
+      return;
+    }
+    el.innerHTML = head + '<div class="rec-list">' + recs.map(recCardHtml).join("") + '</div>' +
+      '<p class="rec-foot">급등 초입·돌파·패턴 유사·바닥 반등 후보를 추천 점수 순으로 고른 참고 목록입니다. 추천 점수에는 60분봉 단기 유사패턴과 최근 3개월 일봉 급등 사례 유사도가 함께 반영됩니다. 이미 급등한 종목(RSI 78 이상·단기 폭등 직후·최근 급등 기준 종목)은 과열 감점으로 제외했습니다. 지지·목표 가격대는 최근 60분봉·일봉과 볼린저밴드 기반 참고용이며 투자 권유가 아닙니다.</p>';
+  }
+
+  /* ---------------- chips ---------------- */
+  function countFor(tab) {
+    var c = (stateData && stateData.candidates) || [];
+    if (tab === "rec") return ((stateData && stateData.recommendations) || []).length;
+    if (tab === "watch") return watchList().length;
+    if (tab === "pattern") return c.filter(function (x) { return x.pattern_match; }).length;
+    return c.length;
+  }
+  function renderChips() {
+    var el = $("filterChips");
+    el.innerHTML = TABS.map(function (t) {
+      return '<button type="button" role="tab" aria-selected="' + (activeTab === t.id ? "true" : "false") + '" class="chip' +
+        (activeTab === t.id ? " active" : "") + '" data-tab="' + t.id + '">' + esc(t.label) +
+        '<span class="chip-n">' + countFor(t.id) + "</span></button>";
+    }).join("");
+    el.querySelectorAll(".chip").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        activeTab = btn.getAttribute("data-tab");
+        sessionStorage.setItem("coin_radar_tab", activeTab);
+        query = "";
+        searchResults = null;
+        $("searchInput").value = "";
+        $("clearSearch").classList.remove("show");
+        render();
+      });
+    });
+  }
+
+  /* ---------------- list rendering ---------------- */
+  function sparkline(series, w, h) {
+    if (!series || series.length < 2) return "";
+    var min = Math.min.apply(null, series), max = Math.max.apply(null, series);
+    var span = (max - min) || 1;
+    var pad = 3;
+    var pts = series.map(function (v, i) {
+      var x = pad + i * (w - pad * 2) / (series.length - 1);
+      var y = h - pad - ((v - min) / span) * (h - pad * 2);
+      return x.toFixed(1) + "," + y.toFixed(1);
+    }).join(" ");
+    return '<svg class="spark" viewBox="0 0 ' + w + " " + h + '" width="' + w + '" height="' + h + '" aria-hidden="true">' +
+      '<polyline points="' + pts + '" fill="none" stroke="var(--key)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg>';
+  }
+
+  function leaderFor(sym) {
+    var ls = (stateData && stateData.leaders) || [];
+    for (var i = 0; i < ls.length; i++) if (ls[i].symbol === sym) return ls[i];
+    return null;
+  }
+
+  function p3BadgeHtml(p3) {
+    return '<span>3개월 급등[' + esc(p3.ref_name) + ' ' + p3.surge_month + '월 +' + Math.round(Number(p3.surge_pct)) + '%] <b>' + p3.similarity + '%</b> 유사</span>';
+  }
+
+  function rowHtml(c, mode, rankOverride) {
+    var pm = c.pattern_match;
+    var p3 = c.pattern_3m;
+    var leader = c.is_leader ? leaderFor(c.symbol) : null;
+    var watched = isWatched(c.symbol);
+    var showBadge = false;
+    if (leader) showBadge = true;
+    else if (pm) showBadge = mode === "pattern" || pm.similarity >= 55;
+    var show3m = false;
+    if (p3) show3m = mode === "pattern3m" || p3.similarity >= 55 || (mode === "rec" && p3.similarity >= 45);
+    var rankNum = rankOverride != null ? rankOverride : c.rank;
+    var badge = "";
+    if (mode === "rec" && c.recommend_rank) {
+      badge = '<div class="pattern-badge hot"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>' +
+        "<span>급등 예상 추천 " + c.recommend_rank + "위 · " + esc(c.pick_badge || "") + " · 추천 점수 <b>" + Number(c.pick_score).toFixed(1) + "</b></span></div>";
+    } else if (leader) {
+      badge = '<div class="pattern-badge leader"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>' +
+        "<span>최근 급등 기준 종목" + (leader.gain_7d != null && leader.kind === "7d" ? " · 최근 7일 +" + leader.gain_7d.toFixed(1) + "%" : " · " + esc(leader.label || "")) + "</span></div>";
+    } else if (showBadge && pm) {
+      badge = '<div class="pattern-badge"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg>' +
+        "<span>최근 급등한 " + esc(pm.leader_name) + "의 급등 직전과 <b>" + pm.similarity + "%</b> 유사</span></div>";
+    }
+    if (show3m && p3) {
+      badge += '<div class="pattern-badge three"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg>' + p3BadgeHtml(p3) + '</div>';
+    }
+    var subScore = "";
+    if (mode === "rec") subScore = c.pick_score != null ? "추천 점수 " + Number(c.pick_score).toFixed(1) : "";
+    else if (mode === "volume") subScore = "거래량 점수 " + c.scores.volume + "/30";
+    else if (mode === "momentum") subScore = "모멘텀 점수 " + c.scores.momentum + "/25";
+    else if (mode === "pattern" && pm) subScore = "패턴 유사도 " + pm.similarity + "%";
+    else if (mode === "pattern3m" && p3) subScore = "3개월 유사도 " + p3.similarity + "% · " + p3.pattern_type;
+    var summary = c.summary || "";
+    var boxScore = mode === "rec" && c.pick_score != null ? c.pick_score : c.scores.total;
+    var boxSuffix = "점";
+    if (mode === "pattern3m" && p3) { boxScore = p3.similarity; boxSuffix = "%"; }
+    return '<div class="row" role="button" tabindex="0" data-sym="' + esc(c.symbol) + '" aria-label="' + esc(c.name) + " 상세 분석 보기\">" +
+      '<div class="rank' + (rankNum <= 3 && (mode === "top" || mode === "rec" || mode === "pattern3m") ? " top" : "") + '">' + (rankNum != null ? rankNum : "") + "</div>" +
+      '<div class="row-body">' +
+        '<div class="row-line1"><span class="coin-name">' + esc(c.name) + '</span><span class="coin-sym">' + esc(c.symbol) + "</span></div>" +
+        '<div class="row-line2"><span class="price">' + fmtPrice(c.price) + '</span><span class="change ' + chgCls(c.change_24h) + '">' + fmtChg(c.change_24h) + "</span></div>" +
+        '<div class="row-summary">' + esc(summary) + (mode === "rec" ? "" : subScore ? " · " + esc(subScore) : "") + "</div>" +
+        badge +
+      "</div>" +
+      '<div class="row-side">' +
+        '<div class="score-box"><span class="score-num">' + Math.round(boxScore) + '<span class="u">' + boxSuffix + '</span></span>' +
+          '<span class="meter"><i style="width:' + Math.max(2, Math.min(100, boxScore)) + '%"></i></span></div>' +
+        '<button type="button" class="star-btn' + (watched ? " on" : "") + '" data-star="' + esc(c.symbol) + '" aria-label="관심 코인 ' + (watched ? "해제" : "저장") + '" aria-pressed="' + (watched ? "true" : "false") + '">' +
+          '<svg class="glyph" aria-hidden="true"><use href="#glyph-star"></use></svg></button>' +
+      "</div>" +
+    "</div>";
+  }
+
+  function leaders3mCardHtml() {
+    var ls = (stateData && stateData.leaders_3m) || [];
+    if (!ls.length) return "";
+    var meta = (stateData && stateData.leaders_3m_meta) || {};
+    var bt = meta.by_type || {};
+    var items = ls.map(function (lp) {
+      return '<div class="leader">' +
+        '<div class="leader-top"><div class="leader-id">' + esc(lp.name) + ' <span class="coin-sym">' + esc(lp.symbol) + '</span> ' +
+          '<span class="leader-type">' + esc(lp.pattern_type) + '</span></div>' +
+        '<div class="leader-gain up">+' + Number(lp.surge_pct).toFixed(1) + '%<span>' + lp.surge_days + '일</span></div></div>' +
+        '<div class="leader-window">' + esc(lp.surge_date_label) + ' 급등 시작 → ' + esc(lp.surge_peak_label || lp.surge_date_label) + ' 고점 · 급등 직전 14일 ' + esc(lp.window_label) + '</div>' +
+        '<div class="leader-mid">' +
+          '<div class="spark-wrap">' + sparkline(lp.series, 96, 38) + '<span class="cap">직전 14일</span></div>' +
+          '<div class="traits">' + (lp.traits || []).map(function (t) { return '<span class="trait">' + esc(t) + '</span>'; }).join("") + '</div>' +
+        '</div>' +
+      '</div>';
+    }).join("");
+    var note = meta.cases_total
+      ? "최근 " + (meta.window_days || 90) + "일 동안 KRW 거래대금 상위 " + (meta.coins_scanned || meta.universe || 0) + "종목에서 " + (meta.max_surge_days || 5) + "일 내 +" + (meta.min_surge_pct || 30) + "% 이상 급등한 사례 " + meta.cases_total + "건 중 대표 " + ls.length + "건입니다(박스권 돌파형 " + (bt["박스권 돌파형"] || 0) + " · 바닥 반등형 " + (bt["바닥 반등형"] || 0) + " · 거래량 선행형 " + (bt["거래량 선행형"] || 0) + "). "
+      : "";
+    return '<section class="card">' +
+      '<div class="card-head"><h2 class="card-title">과거 3개월 대표 급등 사례</h2>' +
+      '<span class="card-sub">실제 급등 직전 14일 일봉 흐름 · 최근 90일 기준</span></div>' +
+      '<div class="leader-list">' + items + "</div>" +
+      '<p class="card-note">' + esc(note) + '후보들의 최근 14일 일봉 흐름을 이 사례들의 급등 직전 패턴과 비교해 유사도가 높은 순서로 정렬했습니다.</p>' +
+    '</section>';
+  }
+
+  function patternToggleHtml() {
+    var c = (stateData && stateData.candidates) || [];
+    var nShort = c.filter(function (x) { return x.pattern_match; }).length;
+    var nLong = c.filter(function (x) { return x.pattern_3m; }).length;
+    var cap = patternView === "long" ? "과거 3개월 급등 사례 vs 최근 14일 일봉" : "최근 급등 기준 종목 vs 최근 24시간 60분봉";
+    return '<div class="seg-row pat-toggle">' +
+      '<div class="seg" role="tablist" aria-label="유사패턴 기준">' +
+        '<button type="button" role="tab" data-pview="short" aria-selected="' + (patternView === "short" ? "true" : "false") + '" class="' + (patternView === "short" ? "active" : "") + '">단기 급등 직전(60분봉)<span class="seg-n">' + nShort + '</span></button>' +
+        '<button type="button" role="tab" data-pview="long" aria-selected="' + (patternView === "long" ? "true" : "false") + '" class="' + (patternView === "long" ? "active" : "") + '">과거 3개월 급등 사례(14일 일봉)<span class="seg-n">' + nLong + '</span></button>' +
+      '</div>' +
+      '<span class="chart-cap">' + cap + '</span>' +
+    '</div>';
+  }
+
+  function leadersCardHtml() {
+    var ls = (stateData && stateData.leaders) || [];
+    if (!ls.length) return "";
+    var items = ls.map(function (lp) {
+      var gainTxt = lp.kind === "7d" && lp.gain_7d != null ? "+" + lp.gain_7d.toFixed(1) + "%" : "+" + Math.abs(lp.gain_24h).toFixed(1) + "%";
+      var period = lp.kind === "7d" ? "7일" : "24h";
+      return '<div class="leader">' +
+        '<div class="leader-top"><div class="leader-id">' + esc(lp.name) + ' <span class="coin-sym">' + esc(lp.symbol) + "</span></div>" +
+        '<div class="leader-gain up">' + gainTxt + "<span>" + period + "</span></div></div>" +
+        '<div class="leader-window">급등 직전 24시간 ' + esc(lp.window_label) + " → " + esc(lp.surge_start_time) + " 급등 시작 (+" + lp.surge_pct + "%)</div>" +
+        '<div class="leader-mid">' +
+          '<div class="spark-wrap">' + sparkline(lp.series, 96, 38) + '<span class="cap">급등 직전 24h</span></div>' +
+          '<div class="traits">' + (lp.traits || []).map(function (t) { return '<span class="trait">' + esc(t) + "</span>"; }).join("") + "</div>" +
+        "</div>" +
+      "</div>";
+    }).join("");
+    return '<section class="card">' +
+      '<div class="card-head"><h2 class="card-title">최근 급등 기준 종목</h2>' +
+      '<span class="card-sub">이 종목들이 본격 급등하기 직전 24시간에 나타난 공통 패턴</span></div>' +
+      '<div class="leader-list">' + items + "</div>" +
+      '<p class="card-note">아래 후보들의 최근 24시간 흐름을 위 급등 직전 패턴과 비교해 유사도가 높은 순서로 정렬했습니다. 유사도는 가격 흐름 상관계수·거래량 변화·보조지표 특성을 결합한 참고 수치입니다.</p>' +
+    "</section>";
+  }
+
+  function rowsCardHtml(title, sub, rowsHtml, emptyMsg) {
+    return '<section class="card">' +
+      '<div class="card-head"><h2 class="card-title">' + esc(title) + '</h2><span class="card-sub">' + esc(sub) + "</span></div>" +
+      (rowsHtml ? '<div class="list">' + rowsHtml + "</div>" : '<div class="empty">' + esc(emptyMsg || "표시할 코인이 없습니다.") + "</div>") +
+    "</section>";
+  }
+
+  function sortedCandidates(mode) {
+    var c = ((stateData && stateData.candidates) || []).slice();
+    if (mode === "rec") {
+      c.sort(function (a, b) {
+        var pa = a.pick_score != null ? a.pick_score : -1, pb = b.pick_score != null ? b.pick_score : -1;
+        return pb - pa || b.scores.total - a.scores.total;
+      });
+    }
+    else if (mode === "volume") c.sort(function (a, b) { return b.scores.volume - a.scores.volume; });
+    else if (mode === "momentum") c.sort(function (a, b) { return b.scores.momentum - a.scores.momentum; });
+    else if (mode === "pattern") {
+      c = c.filter(function (x) { return x.pattern_match; });
+      c.sort(function (a, b) { return b.pattern_match.similarity - a.pattern_match.similarity || b.scores.total - a.scores.total; });
+    } else if (mode === "pattern3m") {
+      c = c.filter(function (x) { return x.pattern_3m; });
+      c.sort(function (a, b) { return b.pattern_3m.similarity - a.pattern_3m.similarity || b.scores.total - a.scores.total; });
+    } else c.sort(function (a, b) { return b.scores.total - a.scores.total; });
+    return c;
+  }
+
+  function renderMain() {
+    var main = $("main");
+    if (searchResults !== null) {
+      var q = query;
+      if (!searchResults.length) {
+        main.innerHTML = rowsCardHtml("검색 결과", "'" + q + "'에 해당하는 KRW 마켓 코인이 없습니다", "", "다른 이름이나 심볼(예: BTC)로 검색해 보세요.");
+        return;
+      }
+      var sr = searchResults.map(function (r) {
+        var ch = r.change_24h != null ? '<span class="change ' + chgCls(r.change_24h) + '">' + fmtChg(r.change_24h) + "</span>" : "";
+        return '<div class="row" role="button" tabindex="0" data-sym="' + esc(r.symbol) + '">' +
+          '<div class="row-body">' +
+            '<div class="row-line1"><span class="coin-name">' + esc(r.name || r.symbol) + '</span><span class="coin-sym">' + esc(r.symbol) + "</span></div>" +
+            '<div class="row-line2">' + (r.price != null ? '<span class="price">' + fmtPrice(r.price) + "</span>" : "") + ch +
+            (r.value_short ? '<span class="row-summary">24h 거래대금 ' + esc(r.value_short) + "원</span>" : "") + "</div>" +
+          "</div>" +
+          '<div class="row-side"><span class="icon-btn" aria-hidden="true"><svg class="glyph" aria-hidden="true"><use href="#glyph-chevron-right"></use></svg></span></div>' +
+        "</div>";
+      }).join("");
+      main.innerHTML = rowsCardHtml("전체 코인 검색", "빗썸 KRW 마켓 " + searchResults.length + "개 결과 · 누르면 상세 분석", sr, "");
+      return;
+    }
+
+    if (!stateData) {
+      main.innerHTML = '<section class="card"><div class="sheet-loading">' + (loadError ? esc(loadError) : '<span class="spinner"></span>시세와 캔들을 불러오는 중…') + "</div></section>";
+      return;
+    }
+
+    var html = "";
+    if (activeTab === "rec") {
+      var recRows = sortedCandidates("rec").map(function (c, i) { return rowHtml(c, "rec", i + 1); }).join("");
+      html += rowsCardHtml("급등 추천 TOP", "급등 초입·돌파·패턴 유사·바닥 반등 추천 점수 순 (과열 종목은 감점)", recRows, "후보가 없습니다.");
+    } else if (activeTab === "top") {
+      html += rowsCardHtml("종합 급등 TOP", "거래량·관심도·추세·모멘텀 100점 종합 점수 순", sortedCandidates("top").map(function (c) { return rowHtml(c, "top"); }).join(""), "후보가 없습니다.");
+    } else if (activeTab === "volume") {
+      html += rowsCardHtml("거래량 폭발", "24h 거래대금 + 최근 3시간 거래량 배수 (30점 만점) 순", sortedCandidates("volume").map(function (c) { return rowHtml(c, "volume"); }).join(""), "후보가 없습니다.");
+    } else if (activeTab === "momentum") {
+      html += rowsCardHtml("보조지표 반등", "RSI(14) 반등·강세 구간 + MACD 전환 (25점 만점) 순", sortedCandidates("momentum").map(function (c) { return rowHtml(c, "momentum"); }).join(""), "후보가 없습니다.");
+    } else if (activeTab === "pattern") {
+      html += patternToggleHtml();
+      if (patternView === "long") {
+        html += leaders3mCardHtml();
+        html += rowsCardHtml(
+          "급등 유사패턴 · 과거 3개월 급등 사례(14일 일봉)",
+          "최근 14일 일봉 흐름이 지난 3개월 급등 직전 사례와 닮은 순",
+          sortedCandidates("pattern3m").map(function (c, i) { return rowHtml(c, "pattern3m", i + 1); }).join(""),
+          "3개월 급등 패턴 후보가 없습니다."
+        );
+      } else {
+        html += leadersCardHtml();
+        html += rowsCardHtml("급등 유사패턴 · 단기 급등 직전(60분봉)", "최근 24시간 흐름이 급등 직전 패턴과 닮은 순", sortedCandidates("pattern").map(function (c) { return rowHtml(c, "pattern"); }).join(""), "유사 패턴 후보가 없습니다.");
+      }
+    } else if (activeTab === "watch") {
+      var all = (stateData.candidates || []).slice();
+      var byMap = {};
+      all.forEach(function (c) { byMap[c.symbol] = c; });
+      var wl = watchList().map(function (w) {
+        if (byMap[w.symbol]) return byMap[w.symbol];
+        return {
+          symbol: w.symbol, name: w.name || w.symbol, price: w.price, change_24h: w.change_24h,
+          scores: { total: w.score != null ? w.score : 0 }, summary: "스캔 후보 밖의 관심 코인 · 눌러서 상세 분석",
+          rank: null, pattern_match: null, is_leader: false, watchedExtra: true
+        };
+      });
+      html += rowsCardHtml("관심 코인", "별표로 저장한 코인 (이 기기에 저장됨)", wl.map(function (c) { return rowHtml(c, "watch"); }).join(""), "아직 관심 코인이 없어요. 코인 오른쪽 별표(★)를 눌러 저장해 보세요.");
+    }
+    main.innerHTML = html;
+  }
+
+  function render() {
+    renderHero();
+    renderRecommendations();
+    renderChips();
+    renderMain();
+  }
+
+  /* ---------------- detail sheet ---------------- */
+  function openSheetDom() {
+    $("sheetBackdrop").hidden = false;
+    document.body.style.overflow = "hidden";
+  }
+  function closeSheet() {
+    $("sheetBackdrop").hidden = true;
+    document.body.style.overflow = "";
+    currentDetail = null;
+  }
+
+  function renderDetailLoading(sym, name) {
+    $("sheetBody").innerHTML =
+      '<div class="sheet-head"><div><h2 class="sheet-title">' + esc(name || sym) + ' <span class="coin-sym">' + esc(sym) + "</span></h2></div>" +
+      '<div class="sheet-tools"><button class="icon-btn" id="sheetClose" type="button" aria-label="닫기"><svg class="glyph" aria-hidden="true"><use href="#glyph-x"></use></svg></button></div></div>' +
+      '<div class="sheet-loading"><span class="spinner"></span>캔들·지표·패턴을 분석하는 중…</div>';
+    var b = $("sheetClose");
+    if (b) b.addEventListener("click", closeSheet);
+  }
+
+  function coinName(sym) {
+    var c = ((stateData && stateData.candidates) || []).filter(function (x) { return x.symbol === sym; })[0];
+    return c ? c.name : sym;
+  }
+
+  function openDetail(sym, nameHint) {
+    openSheetDom();
+    chartTf = "hourly";
+    var cached = detailCache[sym];
+    if (cached && (Date.now() - cached.at) < 60000) {
+      renderDetail(cached.data);
+      return;
+    }
+    renderDetailLoading(sym, nameHint || coinName(sym));
+    fetch("api/coin/" + encodeURIComponent(sym))
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok || res.j.error) throw new Error(res.j.error || "불러오기 실패");
+        detailCache[sym] = { at: Date.now(), data: res.j };
+        if ($("sheetBackdrop").hidden) return;
+        renderDetail(res.j);
+      })
+      .catch(function (err) {
+        $("sheetBody").innerHTML =
+          '<div class="sheet-head"><div><h2 class="sheet-title">' + esc(nameHint || sym) + ' <span class="coin-sym">' + esc(sym) + '</span></h2></div>' +
+          '<div class="sheet-tools"><button class="icon-btn" id="sheetClose" type="button" aria-label="닫기"><svg class="glyph" aria-hidden="true"><use href="#glyph-x"></use></svg></button></div></div>' +
+          '<div class="sheet-loading">상세 분석을 불러오지 못했어요.<br><span class="quiet">' + esc(err && err.message ? err.message : "") + "</span></div>";
+        var b = $("sheetClose");
+        if (b) b.addEventListener("click", closeSheet);
+      });
+  }
+
+  /* ---- SVG charts ---- */
+  function linePath(series, xFn, yFn) {
+    var d = "", open = false;
+    for (var i = 0; i < series.length; i++) {
+      var v = series[i];
+      if (v == null || isNaN(v)) { open = false; continue; }
+      d += (open ? "L" : "M") + xFn(i).toFixed(1) + " " + yFn(v).toFixed(1) + " ";
+      open = true;
+    }
+    return d.trim();
+  }
+
+  function buildPriceChart(candles) {
+    var n = candles.length;
+    if (n < 2) return '<div class="empty">차트에 표시할 캔들이 부족합니다.</div>';
+    var W = 360, H = 252;
+    var padL = 4, padR = 6, padT = 10;
+    var priceTop = padT + 2, priceBot = 178;
+    var volTop = 194, volBot = 244;
+    var lo = Infinity, hi = -Infinity, maxV = 0;
+    candles.forEach(function (c) {
+      lo = Math.min(lo, c.l); hi = Math.max(hi, c.h);
+      if (c.bbu != null) hi = Math.max(hi, c.bbu);
+      if (c.bbl != null) lo = Math.min(lo, c.bbl);
+      maxV = Math.max(maxV, c.v || 0);
+    });
+    if (!(hi > lo)) { hi = lo + 1; }
+    var pad = (hi - lo) * 0.04; lo -= pad; hi += pad;
+    var step = (W - padL - padR) / n;
+    var bodyW = Math.max(1.4, Math.min(9, step * 0.62));
+    var X = function (i) { return padL + (i + 0.5) * step; };
+    var Y = function (v) { return priceTop + (hi - v) / (hi - lo) * (priceBot - priceTop); };
+    var VY = function (v) { return volBot - (maxV > 0 ? (v / maxV) : 0) * (volBot - volTop); };
+
+    var s = '<svg class="chart-svg" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="캔들·볼린저밴드·거래량 차트">';
+    // horizontal guide lines
+    [0.25, 0.5, 0.75].forEach(function (f) {
+      var y = priceTop + f * (priceBot - priceTop);
+      s += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + y.toFixed(1) + '" y2="' + y.toFixed(1) + '" stroke="var(--track)" stroke-width="1"/>';
+    });
+    // Bollinger band area + edges
+    var upPts = [], loPts = [];
+    for (var i = 0; i < n; i++) {
+      if (candles[i].bbu != null && candles[i].bbl != null) {
+        upPts.push(X(i).toFixed(1) + "," + Y(candles[i].bbu).toFixed(1));
+        loPts.push(X(i).toFixed(1) + "," + Y(candles[i].bbl).toFixed(1));
+      }
+    }
+    if (upPts.length > 1) {
+      s += '<polygon points="' + upPts.join(" ") + " " + loPts.reverse().join(" ") + '" fill="var(--faint)" fill-opacity=".10"/>';
+      var uPath = linePath(candles.map(function (c) { return c.bbu; }), X, Y);
+      var lPath = linePath(candles.map(function (c) { return c.bbl; }), X, Y);
+      s += '<path d="' + uPath + '" fill="none" stroke="var(--faint)" stroke-width="1" stroke-dasharray="3 3"/>';
+      s += '<path d="' + lPath + '" fill="none" stroke="var(--faint)" stroke-width="1" stroke-dasharray="3 3"/>';
+    }
+    // volume bars
+    for (var i = 0; i < n; i++) {
+      var c = candles[i];
+      var y = VY(c.v || 0);
+      var h = Math.max(0.6, volBot - y);
+      var col = c.c >= c.o ? "var(--up)" : "var(--down)";
+      s += '<rect x="' + (X(i) - bodyW / 2).toFixed(1) + '" y="' + (volBot - h).toFixed(1) + '" width="' + bodyW.toFixed(1) + '" height="' + h.toFixed(1) + '" rx=".6" fill="' + col + '" fill-opacity=".42"/>';
+    }
+    // candles
+    for (var i = 0; i < n; i++) {
+      var c = candles[i];
+      var col = c.c >= c.o ? "var(--up)" : "var(--down)";
+      var yH = Y(c.h), yL = Y(c.l), yO = Y(c.o), yC = Y(c.c);
+      s += '<line x1="' + X(i).toFixed(1) + '" x2="' + X(i).toFixed(1) + '" y1="' + yH.toFixed(1) + '" y2="' + yL.toFixed(1) + '" stroke="' + col + '" stroke-width="1"/>';
+      var top = Math.min(yO, yC), hh = Math.max(1.1, Math.abs(yC - yO));
+      s += '<rect x="' + (X(i) - bodyW / 2).toFixed(1) + '" y="' + top.toFixed(1) + '" width="' + bodyW.toFixed(1) + '" height="' + hh.toFixed(1) + '" rx=".6" fill="' + col + '"/>';
+    }
+    // EMA lines
+    var e5 = linePath(candles.map(function (c) { return c.e5; }), X, Y);
+    var e20 = linePath(candles.map(function (c) { return c.e20; }), X, Y);
+    if (e5) s += '<path d="' + e5 + '" fill="none" stroke="var(--amber)" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>';
+    if (e20) s += '<path d="' + e20 + '" fill="none" stroke="var(--violet)" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>';
+    // last close marker
+    var last = candles[n - 1];
+    s += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + Y(last.c).toFixed(1) + '" y2="' + Y(last.c).toFixed(1) + '" stroke="var(--text)" stroke-width="1" stroke-opacity=".28" stroke-dasharray="2 3"/>';
+    // volume baseline
+    s += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + volBot + '" y2="' + volBot + '" stroke="var(--track)" stroke-width="1"/>';
+    s += "</svg>";
+    return s;
+  }
+
+  function buildCompareChart(a, b, ariaLabel) {
+    a = a || []; b = b || [];
+    if (a.length < 2 || b.length < 2) return "";
+    var W = 340, H = 148, padL = 8, padR = 8, padT = 12, padB = 12;
+    var all = a.concat(b);
+    var mn = Math.min.apply(null, all), mx = Math.max.apply(null, all);
+    var pad = Math.max((mx - mn) * 0.14, 1.2);
+    mn -= pad; mx += pad;
+    var n = Math.max(a.length, b.length);
+    var X = function (i) { return padL + i * (W - padL - padR) / (n - 1); };
+    var Y = function (v) { return padT + (mx - v) / (mx - mn) * (H - padT - padB); };
+    var zeroY = Y(0);
+    var s = '<svg class="chart-svg" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="' + esc(ariaLabel || "현재 흐름과 급등 직전 정규화 흐름 비교") + '">';
+    s += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + zeroY.toFixed(1) + '" y2="' + zeroY.toFixed(1) + '" stroke="var(--faint)" stroke-width="1" stroke-dasharray="2 4"/>';
+    s += '<path d="' + linePath(b, X, Y) + '" fill="none" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5 4" stroke-linejoin="round" stroke-linecap="round"/>';
+    s += '<path d="' + linePath(a, X, Y) + '" fill="none" stroke="var(--key)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>';
+    // endpoint dots
+    var ai = a.length - 1, bi = b.length - 1;
+    s += '<circle cx="' + X(ai).toFixed(1) + '" cy="' + Y(a[ai]).toFixed(1) + '" r="3" fill="var(--key)"/>';
+    s += '<circle cx="' + X(bi).toFixed(1) + '" cy="' + Y(b[bi]).toFixed(1) + '" r="3" fill="var(--amber)"/>';
+    s += "</svg>";
+    return s;
+  }
+
+  function rsiWord(r) {
+    if (r == null) return "-";
+    if (r >= 70) return "과매수 구간";
+    if (r >= 55) return "강세 구간";
+    if (r >= 45) return "중립 구간";
+    if (r >= 30) return "약세·과매도 접근";
+    return "과매도 구간";
+  }
+  function bwPctWord(p) {
+    if (p == null) return "";
+    var pc = Math.round(p * 100);
+    if (pc >= 90) return " · 최근 60봉 최고 부근(확장)";
+    if (pc <= 12) return " · 최근 60봉 최저 부근(수축)";
+    return " · 최근 60봉 하위 " + pc + "%";
+  }
+  function macdWord(s) {
+    return ({ golden: "골든크로스(강세)", cross_up: "골든크로스 발생", bull: "양수(강세)", bear: "음수(약세)", "n/a": "-" })[s] || "-";
+  }
+
+  function renderDetail(d) {
+    currentDetail = d;
+    var watched = isWatched(d.symbol);
+    var ind = d.indicators || {};
+    var sc = d.scores || {};
+    var items = d.score_items || [];
+    var html = "";
+
+    html += '<div class="sheet-head"><div>' +
+      '<h2 class="sheet-title">' + esc(d.name) + ' <span class="coin-sym">' + esc(d.symbol) + "</span></h2>" +
+      '<div class="sheet-price-row"><span class="sheet-price">' + fmtPrice(d.price) + '</span>' +
+      '<span class="sheet-chg ' + chgCls(d.change_24h) + '">' + fmtChg(d.change_24h) + " (24h)</span>" +
+      (d.gain_7d != null ? '<span class="chart-cap">7일 ' + fmtSigned(d.gain_7d, 1) + "%</span>" : "") + "</div>" +
+      "</div>" +
+      '<div class="sheet-tools">' +
+        '<button type="button" class="icon-btn star' + (watched ? " on" : "") + '" id="sheetStar" aria-label="관심 코인" aria-pressed="' + (watched ? "true" : "false") + '">' +
+          '<svg class="glyph" aria-hidden="true"><use href="#glyph-star"></use></svg></button>' +
+        '<button type="button" class="icon-btn" id="sheetClose" aria-label="닫기">' +
+          '<svg class="glyph" aria-hidden="true"><use href="#glyph-x"></use></svg></button>' +
+      "</div>" +
+    "</div>";
+
+    // recommendation box (shown at top of the sheet when this coin is in TOP 3)
+    var rc = recFor(d.symbol);
+    if (rc) {
+      html += '<section class="card rec-detail">' +
+        '<div class="card-head" style="padding:0 0 8px"><h2 class="card-title">추천 근거 및 참고 가격대</h2>' +
+        '<span class="card-sub">오늘의 급등 예상 추천 TOP 3 · ' + rc.rank + '위</span></div>' +
+        '<div class="rec-detail-top"><span class="rec-rank">' + rc.rank + '</span>' + recBadgeHtml(rc) +
+          '<span class="rec-detail-score">추천 점수<b>' + Number(rc.pick_score).toFixed(1) + '</b></span></div>' +
+        '<p class="rec-headline">' + esc(rc.headline) + '</p>' +
+        '<div style="margin-top:6px">' + recSimHtml(rc) + recSim3Html(rc) + '</div>' +
+        '<div style="margin-top:8px">' + recLevelsHtml(rc) + '</div>' +
+        '<ul class="rec-basis">' + (rc.basis || []).map(function (b) {
+          return '<li><svg class="glyph" aria-hidden="true"><use href="#glyph-check-circle"></use></svg><span>' + esc(b) + '</span></li>';
+        }).join("") + '</ul>' +
+        '<p class="rec-risk"><svg class="glyph" aria-hidden="true"><use href="#glyph-alert-circle"></use></svg><span><b>주의</b> · ' + esc(rc.risk_note || "") + '</span></p>' +
+        '<p class="card-note">지지선·목표선은 최근 60분봉·일봉 저점/고점과 볼린저밴드에서 뽑은 참고 가격대이며, 투자 판단과 책임은 본인에게 있습니다.</p>' +
+      '</section>';
+    }
+
+    // score card
+    html += '<section class="card score-card">' +
+      '<div class="score-big"><b>' + Math.round(sc.total) + "</b><span>/ 100점</span></div>" +
+      '<div class="score-info"><span class="grade">' + esc(sc.grade) + "</span>" +
+      '<span class="score-meta">24h 거래대금 ' + esc(d.value_short) + "원 · 거래대금 " + d.value_rank + "위 · 24h 고가 " + fmtPrice(d.high_24h) + " / 저가 " + fmtPrice(d.low_24h) + "</span></div>" +
+    "</section>";
+
+    // chart card
+    var candles = chartTf === "hourly" ? (d.hourly || []) : (d.daily || []);
+    var first = candles.length ? candles[0].t : "";
+    var lastT = candles.length ? candles[candles.length - 1].t : "";
+    html += '<section class="card">' +
+      '<div class="seg-row">' +
+        '<div class="seg" role="tablist" aria-label="차트 기간">' +
+          '<button type="button" data-tf="hourly" class="' + (chartTf === "hourly" ? "active" : "") + '">60분봉</button>' +
+          '<button type="button" data-tf="daily" class="' + (chartTf === "daily" ? "active" : "") + '">일봉</button>' +
+        "</div>" +
+        '<span class="chart-cap">' + (chartTf === "hourly" ? "최근 48시간 · 완료된 봉 기준" : "최근 30일 · 완료된 봉 기준") + "</span>" +
+      "</div>" +
+      '<div class="chart-wrap">' + buildPriceChart(candles) + "</div>" +
+      '<div class="chart-foot"><span>' + esc(first) + "</span><span>" + esc(lastT) + "</span></div>" +
+      '<div class="legend">' +
+        '<span><i class="lg vol-up"></i>양봉</span><span><i class="lg vol-dn"></i>음봉</span>' +
+        '<span><i class="lg bb"></i>볼린저밴드(20,2)</span>' +
+        '<span><i class="lg ema5"></i>EMA 5</span><span><i class="lg ema20"></i>EMA 20</span><span>아래 막대 = 거래대금</span>' +
+      "</div>" +
+    "</section>";
+
+    // indicator tiles
+    html += '<section class="card"><div class="card-head"><h2 class="card-title">보조지표</h2><span class="card-sub">60분봉 완료 봉 기준</span></div>' +
+      '<div class="tiles">' +
+        '<div class="tile"><span class="tk">RSI(14)</span><span class="tv">' + (ind.rsi != null ? ind.rsi.toFixed(1) : "-") + '</span><span class="ts">' + rsiWord(ind.rsi) + " · " + esc(ind.rsi_state || "-") + " (" + fmtSigned(ind.rsi_delta, 1) + ")</span></div>" +
+        '<div class="tile"><span class="tk">MACD(12,26,9)</span><span class="tv">' + macdWord(ind.macd_state) + '</span><span class="ts">MACD ' + num(ind.macd, 4) + " · 신호 " + num(ind.macd_signal, 4) + " · 히스토 " + num(ind.macd_hist, 4) + "</span></div>" +
+        '<div class="tile"><span class="tk">거래량 배수</span><span class="tv">' + (ind.recent_vol_mult != null ? ind.recent_vol_mult.toFixed(1) + "배" : "-") + '</span><span class="ts">최근 3시간 평균 ÷ 직전 20시간 · 직전 봉 ' + (ind.vol_mult != null ? ind.vol_mult.toFixed(1) + "배" : "-") + "</span></div>" +
+        '<div class="tile"><span class="tk">볼린저밴드(20,2)</span><span class="tv">' + (ind.bb_percent != null ? Math.round(ind.bb_percent * 100) + "%" : "-") + '</span><span class="ts">밴드 내 위치 · 폭 ' + (ind.bb_width != null ? (ind.bb_width * 100).toFixed(1) + "%" : "-") + bwPctWord(ind.bb_width_pctile) + "</span></div>" +
+        '<div class="tile"><span class="tk">EMA 5 / 20 / 60</span><span class="tv">' + (ind.ema5 != null && ind.ema20 != null && ind.ema5 > ind.ema20 ? "단기 상승" : "단기 약세") + '</span><span class="ts">' + num(ind.ema5, 4) + " / " + num(ind.ema20, 4) + " / " + num(ind.ema60, 4) + (ind.ema_cross_soon ? " · 골든크로스 임박" : "") + "</span></div>" +
+        '<div class="tile"><span class="tk">24h 거래대금</span><span class="tv">' + esc(d.value_short) + '원</span><span class="ts">KRW 마켓 ' + d.value_rank + "위 · " + esc(d.english_name || "") + "</span></div>" +
+      "</div></section>";
+
+    // pattern match card
+    var pm = d.pattern_match;
+    if (pm) {
+      html += '<section class="card">' +
+        '<div class="card-head" style="padding:0 4px 8px"><h2 class="card-title">단기 급등 패턴 비교(60분봉)</h2>' +
+        '<span class="card-sub">최근 24시간 흐름 vs 최근 급등 직전 24시간</span></div>' +
+        '<div class="pm-headline"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg>' +
+        "<span>최근 급등한 " + esc(pm.leader_name) + "의 급등 직전과 <span class=\"up\">" + pm.similarity + "%</span> 유사</span></div>" +
+        '<div class="pm-metrics">' +
+          '<span class="pm-metric">유사도 <b>' + pm.similarity + '%</b></span>' +
+          '<span class="pm-metric">가격 흐름 상관 <b>' + pm.correlation + "</b></span>" +
+          '<span class="pm-metric">거래량 상관 <b>' + pm.vol_correlation + "</b></span>" +
+          '<span class="pm-metric">지표 특성 <b>' + pm.indicator_similarity + "%</b></span>" +
+        "</div>" +
+        '<div class="chart-wrap">' + buildCompareChart(pm.current_series, pm.leader_series, "현재 흐름과 급등 직전 정규화 흐름 비교") + "</div>" +
+        '<div class="legend">' +
+          '<span><i class="lg cur"></i>현재 ' + esc(d.name) + " (최근 24시간)</span>" +
+          '<span><i class="lg lead"></i>' + esc(pm.leader_name) + " 급등 직전 (" + esc(pm.leader_window) + ")</span>" +
+        "</div>" +
+        '<div class="chart-foot"><span>구간 시작 = 0%</span><span>현재 ' + fmtSigned(pm.current_series[pm.current_series.length - 1], 1) + "% vs 기준 " + fmtSigned(pm.leader_series[pm.leader_series.length - 1], 1) + "%</span></div>" +
+        '<ul class="sig-list">' + (pm.signals || []).map(function (sg) {
+          return '<li><svg class="glyph" aria-hidden="true"><use href="#glyph-check-circle"></use></svg><div><b>' + esc(sg.title) + "</b><span>" + esc(sg.detail) + "</span></div></li>";
+        }).join("") + "</ul>" +
+        '<p class="card-note">기준 종목: ' + esc(pm.leader_name) + " · " + esc(pm.leader_label) + " · 급등 직전 24시간 " + esc(pm.leader_window) + " → 고점 " + esc(pm.leader_surge_time) + ". 유사도는 가격 흐름 상관계수·거래량 변화·보조지표 특성을 결합한 참고 수치입니다.</p>" +
+      "</section>";
+    } else if (d.is_leader) {
+      var lp = leaderFor(d.symbol);
+      html += '<section class="card">' +
+        '<div class="pm-headline"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg><span>최근 급등 기준 종목</span></div>' +
+        (lp
+          ? '<div class="pm-metrics"><span class="pm-metric">' + esc(lp.label) + '</span><span class="pm-metric">급등 직전 24시간 <b>' + esc(lp.window_label) + '</b></span><span class="pm-metric">급등 시작 <b>' + esc(lp.surge_start_time) + '</b> (+' + lp.surge_pct + '%)</span></div>' +
+            '<div class="chart-wrap"><div class="spark-wrap">' + sparkline(lp.series, 300, 92) + '</div></div>' +
+            '<div class="traits" style="margin-top:8px">' + (lp.traits || []).map(function (t) { return '<span class="trait">' + esc(t) + '</span>'; }).join('') + '</div>' +
+            '<p class="card-note">최근 크게 급등한 기준 종목입니다. 위 곡선은 본격 급등이 시작되기 직전 24시간의 가격 흐름(시작=0%)이며, 다른 코인들의 현재 흐름을 이 패턴과 비교합니다.</p>'
+          : '<p class="card-note">최근 크게 급등한 기준 종목입니다.</p>') +
+      '</section>';
+    }
+
+    // 3-month daily surge pattern card
+    var p3 = d.pattern_3m;
+    if (p3) {
+      var p3a = p3.current_series || [], p3b = p3.ref_series || [];
+      html += '<section class="card">' +
+        '<div class="card-head" style="padding:0 4px 8px"><h2 class="card-title">과거 3개월 급등 패턴 비교</h2>' +
+        '<span class="card-sub">최근 14일 일봉 흐름 vs 최근 90일 실제 급등 사례</span></div>' +
+        '<div class="pm-headline"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg>' +
+        "<span>3개월 전 " + esc(p3.ref_name) + " <span class=\"up\">" + p3.surge_month + "월 +" + Number(p3.surge_pct).toFixed(1) + "%</span> 급등 직전과 <span class=\"up\">" + p3.similarity + "%</span> 유사</span></div>" +
+        '<div class="pm-metrics">' +
+          '<span class="pm-metric">유사도 <b>' + p3.similarity + '%</b></span>' +
+          '<span class="pm-metric">유형 <b>' + esc(p3.pattern_type) + '</b></span>' +
+          '<span class="pm-metric">가격 흐름 상관 <b>' + p3.correlation + '</b></span>' +
+          '<span class="pm-metric">거래대금 상관 <b>' + p3.vol_correlation + '</b></span>' +
+          '<span class="pm-metric">지표 특성 <b>' + p3.indicator_similarity + '%</b></span>' +
+        '</div>' +
+        '<div class="chart-wrap">' + buildCompareChart(p3a, p3b, "현재 14일 일봉과 과거 3개월 급등 직전 흐름 비교") + '</div>' +
+        '<div class="legend">' +
+          '<span><i class="lg cur"></i>현재 ' + esc(d.name) + ' (최근 14일 일봉)</span>' +
+          '<span><i class="lg lead"></i>' + esc(p3.ref_name) + ' 급등 직전 14일 (' + esc(p3.window_label) + ')</span>' +
+        '</div>' +
+        (p3a.length && p3b.length
+          ? '<div class="chart-foot"><span>구간 시작 = 0%</span><span>현재 ' + fmtSigned(p3a[p3a.length - 1], 1) + '% vs 사례 ' + fmtSigned(p3b[p3b.length - 1], 1) + '%</span></div>'
+          : '') +
+        '<ul class="sig-list">' + (p3.signals || []).map(function (sg) {
+          return '<li><svg class="glyph" aria-hidden="true"><use href="#glyph-check-circle"></use></svg><div><b>' + esc(sg.title) + '</b><span>' + esc(sg.detail) + '</span></div></li>';
+        }).join("") + '</ul>' +
+        '<p class="card-note">기준 사례: ' + esc(p3.ref_name) + ' · ' + esc(p3.surge_date) + ' 급등 시작(' + p3.surge_days + '일간 +' + Number(p3.surge_pct).toFixed(1) + '%) · 유형 ' + esc(p3.pattern_type) + '. 유사도는 14일 정규화 가격 흐름·거래대금 변화·보조지표(RSI·볼린저·EMA) 특성을 결합한 참고 수치입니다.</p>' +
+      '</section>';
+    }
+
+    // score bars
+    html += '<section class="card"><div class="card-head"><h2 class="card-title">4대 점수 상세</h2><span class="card-sub">100점 만점 · 기술적 지표 기반</span></div>' +
+      items.map(function (it) {
+        var pct = Math.max(2, Math.min(100, (it.score / it.max) * 100));
+        return '<div class="bar-item">' +
+          '<div class="bar-head"><span class="bar-label">' + esc(it.label) + '</span><span class="bar-score">' + Number(it.score).toFixed(1) + ' <span>/ ' + it.max + "점</span></span></div>" +
+          '<div class="bar-track"><i style="width:' + pct + '%"></i></div>' +
+          '<div class="bar-detail">' + esc(it.detail) + "</div>" +
+        "</div>";
+      }).join("") +
+    "</section>";
+
+    // reasons & risks
+    html += '<section class="card"><div class="card-head"><h2 class="card-title">핵심 근거</h2></div>' +
+      '<ul class="list-plain">' + (d.reasons || []).map(function (r) {
+        return '<li><svg class="glyph" aria-hidden="true"><use href="#glyph-check-circle"></use></svg><span>' + esc(r) + "</span></li>";
+      }).join("") + "</ul></section>";
+    html += '<section class="card"><div class="card-head"><h2 class="card-title">주의할 리스크</h2></div>' +
+      '<ul class="list-plain risk">' + (d.risks || []).map(function (r) {
+        return '<li><svg class="glyph" aria-hidden="true"><use href="#glyph-alert-circle"></use></svg><span>' + esc(r) + "</span></li>";
+      }).join("") + "</ul>" +
+      '<p class="card-note">본 정보는 기술적 지표 기반 참고 자료이며, 투자 판단과 책임은 본인에게 있습니다.</p>' +
+    "</section>";
+
+    $("sheetBody").innerHTML = '<div class="sheet-body">' + html + "</div>";
+    $("sheetBody").scrollTop = 0;
+    $("sheet").scrollTop = 0;
+
+    var closeBtn = $("sheetClose");
+    if (closeBtn) closeBtn.addEventListener("click", closeSheet);
+    var starBtn = $("sheetStar");
+    if (starBtn) starBtn.addEventListener("click", function () {
+      toggleWatch(d.symbol, { symbol: d.symbol, name: d.name, price: d.price, change_24h: d.change_24h, score: Math.round(d.scores.total), at: Date.now() });
+    });
+    $("sheetBody").querySelectorAll("[data-tf]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var keep = $("sheet").scrollTop;
+        chartTf = btn.getAttribute("data-tf");
+        renderDetail(d);
+        $("sheet").scrollTop = keep;
+      });
+    });
+  }
+
+  /* ---------------- data loading ---------------- */
+  function applyData(data) {
+    stateData = data;
+    // keep cached detail rows fresh only when their symbol still exists
+    render();
+  }
+
+  function loadInitial() {
+    if (stateData) return;
+    fetch("api/load")
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j && (j.candidates || j.market)) { loadError = ""; applyData(j); }
+        else { loadError = "시세 데이터를 불러오지 못했어요."; render(); }
+      })
+      .catch(function () { loadError = "백엔드에 연결하지 못했어요. 잠시 후 다시 열어 주세요."; render(); });
+  }
+
+  function refreshSilently() {
+    fetch("api/load")
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.candidates) return;
+        if (!stateData || j.updated_at !== stateData.updated_at) {
+          stateData = j;
+          render();
+        }
+      })
+      .catch(function () {});
+  }
+
+  var rescanBtn = $("rescanBtn");
+  rescanBtn.addEventListener("click", function () {
+    if (rescanBtn.disabled) return;
+    rescanBtn.disabled = true;
+    rescanBtn.classList.add("busy");
+    rescanBtn.querySelector("span").textContent = "재스캔 중…";
+    fetch("api/scan?refresh=1")
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j && j.candidates && j.candidates.length) {
+          stateData = j;
+          detailCache = {};
+          render();
+          showToast("재스캔 완료 · " + (j.updated_label || "") + " 기준");
+        } else {
+          showToast("재스캔에 실패했어요. 잠시 후 다시 시도해 주세요.");
+        }
+      })
+      .catch(function () { showToast("네트워크 오류로 재스캔하지 못했어요."); })
+      .then(function () {
+        rescanBtn.disabled = false;
+        rescanBtn.classList.remove("busy");
+        rescanBtn.querySelector("span").textContent = "실시간 재스캔";
+      });
+  });
+
+  $("heroLead").addEventListener("click", function () {
+    var sym = this.getAttribute("data-sym");
+    if (sym) openDetail(sym);
+  });
+
+  /* ---------------- search ---------------- */
+  var searchInput = $("searchInput");
+  var clearBtn = $("clearSearch");
+
+  function runSearch(q) {
+    var seq = ++searchSeq;
+    fetch("api/search?q=" + encodeURIComponent(q))
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (seq !== searchSeq) return;
+        searchResults = (j && j.results) || [];
+        renderMain();
+      })
+      .catch(function () {
+        if (seq !== searchSeq) return;
+        searchResults = [];
+        renderMain();
+      });
+  }
+  searchInput.addEventListener("input", function () {
+    query = searchInput.value.trim();
+    clearBtn.classList.toggle("show", query.length > 0);
+    if (searchTimer) clearTimeout(searchTimer);
+    if (!query) {
+      searchResults = null;
+      searchSeq++;
+      renderMain();
+      return;
+    }
+    searchTimer = setTimeout(function () { runSearch(query); }, 260);
+  });
+  searchInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && query) { clearTimeout(searchTimer); runSearch(query); }
+  });
+  clearBtn.addEventListener("click", function () {
+    searchInput.value = "";
+    query = "";
+    searchResults = null;
+    searchSeq++;
+    clearBtn.classList.remove("show");
+    renderMain();
+  });
+
+  /* ---------------- delegation ---------------- */
+  $("main").addEventListener("click", function (e) {
+    var pv = e.target.closest("[data-pview]");
+    if (pv) {
+      patternView = pv.getAttribute("data-pview");
+      if (patternView !== "long") patternView = "short";
+      sessionStorage.setItem("coin_radar_pattern_view", patternView);
+      renderMain();
+      return;
+    }
+    var star = e.target.closest("[data-star]");
+    if (star) {
+      e.stopPropagation();
+      var sym = star.getAttribute("data-star");
+      var cands = (stateData && stateData.candidates) || [];
+      var c = cands.filter(function (x) { return x.symbol === sym; })[0];
+      if (!c) {
+        var wl = watchList().filter(function (x) { return x.symbol === sym; })[0];
+        if (wl) c = wl;
+      }
+      if (c) toggleWatch(sym, { symbol: sym, name: c.name, price: c.price, change_24h: c.change_24h, score: c.scores ? Math.round(c.scores.total) : null, at: Date.now() });
+      return;
+    }
+    var row = e.target.closest(".row[data-sym]");
+    if (row) openDetail(row.getAttribute("data-sym"));
+  });
+  $("main").addEventListener("keydown", function (e) {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    var row = e.target.closest(".row[data-sym]");
+    if (row && e.target === row) { e.preventDefault(); openDetail(row.getAttribute("data-sym")); }
+  });
+
+  $("recSection").addEventListener("click", function (e) {
+    var card = e.target.closest("[data-rec-sym]");
+    if (card) openDetail(card.getAttribute("data-rec-sym"));
+  });
+  $("recSection").addEventListener("keydown", function (e) {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    var card = e.target.closest("[data-rec-sym]");
+    if (card && e.target === card) { e.preventDefault(); openDetail(card.getAttribute("data-rec-sym")); }
+  });
+
+  $("sheetBackdrop").addEventListener("click", function (e) {
+    if (e.target === $("sheetBackdrop")) closeSheet();
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !$("sheetBackdrop").hidden) closeSheet();
+  });
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") refreshSilently();
+  });
+
+  /* ---------------- boot ---------------- */
+  render();
+  if (!stateData) loadInitial();
+})();
+</script>
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("/sw.js").catch(function () {});
+  });
+}
+</script>
+</body>
+</html>

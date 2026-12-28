@@ -1,0 +1,2897 @@
+"""Coin Radar backend.
+
+Bithumb public API (ticker / candles / market list) + Fear & Greed index are
+fetched and combined into a 100-point "surge potential" score, plus a pattern
+matcher that compares each coin's current 24-hour flow with the pre-surge
+pattern of the most recent surge leaders.
+"""
+
+import json
+import math
+import os
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+
+import requests
+from flask import Flask, jsonify, request, send_from_directory
+
+app = Flask(__name__)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+KST = timezone(timedelta(hours=9))
+# Render 무료 웹서비스는 배포 폴더가 읽기 전용이므로 쓰기 가능한 /tmp를 기본 캐시 경로로 쓴다.
+DATA_DIR = os.environ.get("DATA_DIR", "/tmp")
+try:
+    os.makedirs(DATA_DIR, exist_ok=True)
+except OSError:
+    pass
+DB_PATH = os.path.join(DATA_DIR, "coin_cache.db")
+
+SCAN_TTL = 90
+CANDLE_TTL = 90
+TICKER_TTL = 60
+FNG_TTL = 300
+MARKET_TTL = 6 * 3600
+
+TICKER_URL = "https://api.bithumb.com/public/ticker/ALL_KRW"
+MARKET_URL = "https://api.bithumb.com/v1/market/all?market=KRW"
+FNG_URL = "https://api.alternative.me/fng/?limit=2"
+HOUR_URL = "https://api.bithumb.com/v1/candles/minutes/60?market=KRW-{sym}&count={count}"
+DAY_URL = "https://api.bithumb.com/v1/candles/days?market=KRW-{sym}&count={count}"
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; PickleCoinRadar/1.0)",
+    "Accept": "application/json",
+}
+
+CANDIDATE_LIMIT = 20
+TOP_VALUE_N = 12
+TOP_GAINER_N = 10
+MIN_GAINER_VALUE = 1e8  # 1억 원: ignore dust coins in the 24h gainer pool
+LEADER_MIN_VALUE = 5e8  # 5억 원: liquidity floor for a "surge leader"
+HOUR_BARS = 120
+DAY_BARS = 110
+PATTERN_LEN = 24
+CHART_HOURS = 48
+CHART_DAYS = 30
+
+# 3-month daily surge pattern library
+LIB3M_TTL = 6 * 3600
+LIB3M_KEY = "lib_3m_v1"
+PATTERN_3M_DAYS = 14
+SURGE3M_MAX_FWD = 5
+SURGE3M_MIN_GAIN = 0.30
+SURGE3M_WINDOW_DAYS = 90
+SURGE3M_UNIVERSE = 40
+SURGE3M_FETCH_DAYS = 110
+SURGE3M_MAX_CASES = 90
+
+FNG_KO = {
+    "Extreme Fear": "극단적 공포",
+    "Fear": "공포",
+    "Neutral": "중립",
+    "Greed": "탐욕",
+    "Extreme Greed": "극단적 탐욕",
+}
+
+
+# ---------------------------------------------------------------- cache (SQLite)
+
+def _db():
+    conn = sqlite3.connect(DB_PATH, timeout=8)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at REAL NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS cache3m (key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at REAL NOT NULL)"
+    )
+    return conn
+
+
+def cache_get(key, ttl=None):
+    """Return (value, updated_at). With ttl, returns (None, None) when stale."""
+    try:
+        conn = _db()
+        row = conn.execute("SELECT payload, updated_at FROM cache WHERE key=?", (key,)).fetchone()
+        conn.close()
+    except Exception:
+        return None, None
+    if not row:
+        return None, None
+    if ttl is not None and (time.time() - row[1]) >= ttl:
+        return None, None
+    try:
+        return json.loads(row[0]), row[1]
+    except Exception:
+        return None, None
+
+
+def cache_set(key, value):
+    cache_set_many([(key, value)])
+
+
+def cache_set_many(items):
+    try:
+        conn = _db()
+        now = time.time()
+        conn.executemany(
+            "INSERT OR REPLACE INTO cache (key, payload, updated_at) VALUES (?,?,?)",
+            [(k, json.dumps(v, ensure_ascii=False, separators=(",", ":")), now) for k, v in items],
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def cache3m_get(key, ttl=None):
+    """6-hour library cache kept apart from the 90s scan cache."""
+    try:
+        conn = _db()
+        row = conn.execute("SELECT payload, updated_at FROM cache3m WHERE key=?", (key,)).fetchone()
+        conn.close()
+    except Exception:
+        return None, None
+    if not row:
+        return None, None
+    if ttl is not None and (time.time() - row[1]) >= ttl:
+        return None, None
+    try:
+        return json.loads(row[0]), row[1]
+    except Exception:
+        return None, None
+
+
+def cache3m_set(key, value):
+    try:
+        conn = _db()
+        conn.execute(
+            "INSERT OR REPLACE INTO cache3m (key, payload, updated_at) VALUES (?,?,?)",
+            (key, json.dumps(value, ensure_ascii=False, separators=(",", ":")), time.time()),
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- upstream data
+
+def fetch_json(url, timeout=8):
+    r = requests.get(url, headers=HEADERS, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def fetch_ticker():
+    raw = fetch_json(TICKER_URL, timeout=8)
+    data = {}
+    for sym, d in (raw.get("data") or {}).items():
+        if sym == "date" or not isinstance(d, dict):
+            continue
+        try:
+            price = float(d.get("closing_price") or 0)
+            if price <= 0:
+                continue
+            data[sym] = {
+                "price": price,
+                "change_24h": float(d.get("fluctate_rate_24H") or 0),
+                "value_24h": float(d.get("acc_trade_value_24H") or 0),
+                "volume_24h": float(d.get("units_traded_24H") or 0),
+                "high_24h": float(d.get("max_price") or 0),
+                "low_24h": float(d.get("min_price") or 0),
+            }
+        except (TypeError, ValueError):
+            continue
+    if not data:
+        raise ValueError("empty ticker")
+    cache_set("ticker", data)
+    return data
+
+
+def get_ticker():
+    data, _ = cache_get("ticker", TICKER_TTL)
+    if data:
+        return data
+    try:
+        return fetch_ticker()
+    except Exception:
+        old, _ = cache_get("ticker")
+        if old:
+            return old
+        raise
+
+
+def fetch_markets():
+    raw = fetch_json(MARKET_URL, timeout=8)
+    rows = []
+    for m in raw or []:
+        market = m.get("market") or ""
+        if not market.startswith("KRW-"):
+            continue
+        rows.append(
+            {
+                "symbol": market.split("-", 1)[1],
+                "market": market,
+                "name": m.get("korean_name") or "",
+                "english_name": m.get("english_name") or "",
+            }
+        )
+    if not rows:
+        raise ValueError("empty markets")
+    cache_set("markets", rows)
+    return rows
+
+
+def get_markets():
+    data, _ = cache_get("markets", MARKET_TTL)
+    if data:
+        return data
+    try:
+        return fetch_markets()
+    except Exception:
+        old, _ = cache_get("markets")
+        return old or []
+
+
+def fetch_fng():
+    raw = fetch_json(FNG_URL, timeout=6)
+    rows = raw.get("data") or []
+    cur = rows[0] if rows else {}
+    prev = rows[1] if len(rows) > 1 else {}
+
+    def _int(v):
+        try:
+            return int(str(v))
+        except (TypeError, ValueError):
+            return None
+
+    cls = cur.get("value_classification") or ""
+    pcls = prev.get("value_classification") or ""
+    out = {
+        "value": _int(cur.get("value")),
+        "classification": cls,
+        "label": FNG_KO.get(cls, cls),
+        "prev_value": _int(prev.get("value")),
+        "prev_classification": pcls,
+        "prev_label": FNG_KO.get(pcls, pcls),
+    }
+    if out["value"] is None:
+        raise ValueError("empty fng")
+    cache_set("fng", out)
+    return out
+
+
+def get_fng(force=False):
+    if not force:
+        data, _ = cache_get("fng", FNG_TTL)
+        if data:
+            return data
+    try:
+        return fetch_fng()
+    except Exception:
+        old, _ = cache_get("fng")
+        return old or {"value": None, "label": "", "classification": "", "prev_value": None, "prev_label": ""}
+
+
+def fetch_candles(symbol, interval, days=None):
+    if interval == "60":
+        url = HOUR_URL.format(sym=symbol, count=HOUR_BARS)
+    else:
+        url = DAY_URL.format(sym=symbol, count=days or DAY_BARS)
+    raw = fetch_json(url, timeout=8)
+    rows = []
+    for x in reversed(raw):  # Bithumb returns newest first
+        rows.append(
+            {
+                "t": x.get("candle_date_time_kst", ""),
+                "o": float(x["opening_price"]),
+                "h": float(x["high_price"]),
+                "l": float(x["low_price"]),
+                "c": float(x["trade_price"]),
+                "v": float(x.get("candle_acc_trade_volume") or 0),
+                "a": float(x.get("candle_acc_trade_price") or 0),
+            }
+        )
+    return rows
+
+
+def drop_partial(candles, interval):
+    """Remove the candle that is still forming (current hour / current day, KST)."""
+    if not candles:
+        return candles
+    last = candles[-1]
+    now = datetime.now(KST)
+    try:
+        dt = datetime.strptime(last["t"][:19], "%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        return candles
+    if interval == "60":
+        if (dt.year, dt.month, dt.day, dt.hour) == (now.year, now.month, now.day, now.hour):
+            return candles[:-1]
+    else:
+        if (dt.year, dt.month, dt.day) == (now.year, now.month, now.day):
+            return candles[:-1]
+    return candles
+
+
+# ---------------------------------------------------------------- indicators
+
+def clamp(v, lo, hi):
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def ema(vals, n):
+    out = [None] * len(vals)
+    if len(vals) < n:
+        return out
+    alpha = 2.0 / (n + 1)
+    prev = sum(vals[:n]) / n
+    out[n - 1] = prev
+    for i in range(n, len(vals)):
+        prev = vals[i] * alpha + prev * (1 - alpha)
+        out[i] = prev
+    return out
+
+
+def rsi(vals, n=14):
+    out = [None] * len(vals)
+    if len(vals) <= n:
+        return out
+    gains = 0.0
+    losses = 0.0
+    for i in range(1, n + 1):
+        ch = vals[i] - vals[i - 1]
+        gains += max(ch, 0.0)
+        losses += max(-ch, 0.0)
+    ag = gains / n
+    al = losses / n
+    out[n] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+    for i in range(n + 1, len(vals)):
+        ch = vals[i] - vals[i - 1]
+        ag = (ag * (n - 1) + max(ch, 0.0)) / n
+        al = (al * (n - 1) + max(-ch, 0.0)) / n
+        out[i] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+    return out
+
+
+def bollinger(vals, n=20, k=2.0):
+    size = len(vals)
+    upper = [None] * size
+    mid = [None] * size
+    lower = [None] * size
+    width = [None] * size
+    for i in range(n - 1, size):
+        window = vals[i - n + 1 : i + 1]
+        mean = sum(window) / n
+        var = sum((x - mean) ** 2 for x in window) / n
+        sd = math.sqrt(var)
+        upper[i] = mean + k * sd
+        mid[i] = mean
+        lower[i] = mean - k * sd
+        width[i] = (upper[i] - lower[i]) / mean if mean else None
+    return upper, mid, lower, width
+
+
+def macd(vals, fast=12, slow=26, sig=9):
+    ef = ema(vals, fast)
+    es = ema(vals, slow)
+    size = len(vals)
+    line = [None] * size
+    for i in range(size):
+        if ef[i] is not None and es[i] is not None:
+            line[i] = ef[i] - es[i]
+    start = next((i for i, v in enumerate(line) if v is not None), None)
+    signal = [None] * size
+    hist = [None] * size
+    if start is not None:
+        se = ema(line[start:], sig)
+        for j, v in enumerate(se):
+            if v is not None:
+                signal[start + j] = v
+                hist[start + j] = line[start + j] - v
+    return line, signal, hist
+
+
+def compute_indicators(candles):
+    closes = [c["c"] for c in candles]
+    size = len(closes)
+    e5 = ema(closes, 5)
+    e20 = ema(closes, 20)
+    e60 = ema(closes, 60)
+    r = rsi(closes, 14)
+    bu, bm, bl, bw = bollinger(closes, 20, 2.0)
+    ml, sl, hl = macd(closes)
+    bbp = [None] * size
+    for i in range(size):
+        if bu[i] is not None and bu[i] > bl[i]:
+            bbp[i] = (closes[i] - bl[i]) / (bu[i] - bl[i])
+    return {
+        "closes": closes,
+        "ema5": e5,
+        "ema20": e20,
+        "ema60": e60,
+        "rsi": r,
+        "bb_upper": bu,
+        "bb_mid": bm,
+        "bb_lower": bl,
+        "bb_width": bw,
+        "bb_percent": bbp,
+        "macd": ml,
+        "macd_signal": sl,
+        "macd_hist": hl,
+    }
+
+
+def percentile_rank(series, idx, lookback=48):
+    cur = series[idx] if 0 <= idx < len(series) else None
+    if cur is None:
+        return None
+    vals = [v for v in series[max(0, idx - lookback + 1) : idx + 1] if v is not None]
+    if len(vals) < 5:
+        return None
+    return sum(1 for v in vals if v <= cur) / len(vals)
+
+
+def mean(vals):
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def stdev(vals):
+    if len(vals) < 2:
+        return 0.0
+    m = mean(vals)
+    return math.sqrt(sum((v - m) ** 2 for v in vals) / len(vals))
+
+
+def last_valid(arr, offset=0):
+    """Return the value `offset` valid steps back from the end."""
+    i = len(arr) - 1
+    count = 0
+    while i >= 0:
+        if arr[i] is not None:
+            if count == offset:
+                return arr[i]
+            count += 1
+        i -= 1
+    return None
+
+
+def build_indicator_summary(inds, price, hourly):
+    n = len(inds["closes"])
+    r = last_valid(inds["rsi"], 0)
+    r_prev = last_valid(inds["rsi"], 3)
+    rsi_delta = (r - r_prev) if (r is not None and r_prev is not None) else 0.0
+    e5, e20, e60 = last_valid(inds["ema5"]), last_valid(inds["ema20"]), last_valid(inds["ema60"])
+    e5_prev = last_valid(inds["ema5"], 2)
+    e20_prev = last_valid(inds["ema20"], 4)
+    e20_5ago = last_valid(inds["ema20"], 5)
+    slope = (e20 / e20_5ago - 1) if (e20 and e20_5ago) else None
+
+    ml = last_valid(inds["macd"], 0)
+    sl = last_valid(inds["macd_signal"], 0)
+    hl = last_valid(inds["macd_hist"], 0)
+    hl_prev = last_valid(inds["macd_hist"], 1)
+    hl_prev2 = last_valid(inds["macd_hist"], 2)
+    hist_rising = hl is not None and hl_prev is not None and hl > hl_prev
+    hist_rising2 = (
+        hl is not None and hl_prev is not None and hl_prev2 is not None and hl > hl_prev > hl_prev2
+    )
+    # golden cross inside the last 3 completed bars
+    hist = inds["macd_hist"]
+    crossed_up = False
+    for i in range(max(1, len(hist) - 3), len(hist)):
+        if hist[i] is not None and hist[i - 1] is not None:
+            if hist[i] > 0 >= hist[i - 1]:
+                crossed_up = True
+                break
+    if hl is None:
+        macd_state = "n/a"
+    elif hl > 0:
+        macd_state = "cross_up" if crossed_up else ("golden" if (ml is not None and sl is not None and ml > sl) else "bull")
+    else:
+        macd_state = "bear"
+
+    bbp = inds["bb_percent"][-1] if n else None
+    if bbp is None:
+        bbp = last_valid(inds["bb_percent"])
+    bw = last_valid(inds["bb_width"])
+    bw_pct = percentile_rank(inds["bb_width"], n - 1, 60)
+    if bw_pct is None:
+        # look back up to a few bars where width exists
+        for back in range(1, 5):
+            bw_pct = percentile_rank(inds["bb_width"], n - 1 - back, 60)
+            if bw_pct is not None:
+                break
+
+    # volume multiples on completed hourly candles (trade value in KRW)
+    values = [c["a"] for c in hourly]
+    vol_mult = None
+    recent_vol_mult = None
+    if len(values) >= 4:
+        last_a = values[-1]
+        prior = values[-21:-1] if len(values) >= 21 else values[:-1]
+        avg20 = mean(prior)
+        vol_mult = (last_a / avg20) if avg20 > 0 else None
+        if len(values) >= 24:
+            r3 = mean(values[-3:])
+            prev20 = mean(values[-23:-3])
+            recent_vol_mult = (r3 / prev20) if prev20 > 0 else None
+        if recent_vol_mult is None and vol_mult is not None:
+            recent_vol_mult = vol_mult
+
+    return {
+        "price": price,
+        "rsi": r,
+        "rsi_prev": r_prev,
+        "rsi_delta": rsi_delta,
+        "rsi_state": "상승" if rsi_delta > 0.5 else ("하락" if rsi_delta < -0.5 else "보합"),
+        "macd_line": ml,
+        "macd_signal": sl,
+        "macd_hist": hl,
+        "macd_hist_prev": hl_prev,
+        "macd_state": macd_state,
+        "hist_rising": hist_rising,
+        "hist_rising2": hist_rising2,
+        "ema5": e5,
+        "ema20": e20,
+        "ema60": e60,
+        "ema5_rising": (e5 is not None and e5_prev is not None and e5 > e5_prev),
+        "ema20_rising": (e20 is not None and e20_prev is not None and e20 > e20_prev),
+        "ema_cross_soon": bool(
+            e5 is not None and e20 is not None and e5 <= e20 and (e5 / e20 - 1) > -0.005 and (e5 is not None and e5_prev is not None and e5 > e5_prev)
+        ),
+        "ema20_slope": slope,
+        "bb_upper": last_valid(inds["bb_upper"]),
+        "bb_mid": last_valid(inds["bb_mid"]),
+        "bb_lower": last_valid(inds["bb_lower"]),
+        "bb_width": bw,
+        "bb_percent": bbp,
+        "bb_width_pctile": bw_pct,
+        "vol_mult": vol_mult,
+        "recent_vol_mult": recent_vol_mult,
+    }
+
+
+# ---------------------------------------------------------------- scoring
+
+def score_coin(t, ind, fng, value_rank):
+    # ---- A. 거래량 폭발력 (30)
+    val = max(t["value_24h"], 1.0)
+    a1 = 12.0 * clamp((math.log10(val) - 8.0) / (math.log10(5e10) - 8.0), 0.0, 1.0)
+    r3 = ind["recent_vol_mult"] if ind["recent_vol_mult"] is not None else 0.5
+    a2 = 18.0 * clamp((r3 - 0.7) / (3.0 - 0.7), 0.0, 1.0)
+    volume_score = a1 + a2
+
+    # ---- B. 시장 관심도·심리 (20)
+    b1 = 8.0 * clamp(1.0 - math.log10(max(value_rank, 1)) / 2.1, 0.0, 1.0)
+    ch = t["change_24h"]
+    if ch >= 40:
+        b2 = 2.0
+    elif ch >= 20:
+        b2 = 4.0
+    elif ch >= 5:
+        b2 = 7.0
+    elif ch >= 1:
+        b2 = 5.5
+    elif ch >= -3:
+        b2 = 4.0
+    elif ch >= -8:
+        b2 = 2.5
+    else:
+        b2 = 1.0
+    fv = fng.get("value")
+    if fv is None:
+        b3 = 3.0
+    elif fv <= 25:
+        b3 = 4.0
+    elif fv <= 45:
+        b3 = 3.5
+    elif fv <= 55:
+        b3 = 3.0
+    elif fv <= 75:
+        b3 = 3.0
+    else:
+        b3 = 2.5
+    interest_score = b1 + b2 + b3
+
+    # ---- C. 추세·차트 패턴 (25)
+    e5, e20, e60 = ind["ema5"], ind["ema20"], ind["ema60"]
+    c1 = 0.0
+    if e5 is not None and e20 is not None:
+        if e5 > e20:
+            c1 += 6.0
+        elif ind["ema_cross_soon"]:
+            c1 += 3.0
+    if e20 is not None and e60 is not None:
+        if e20 > e60:
+            c1 += 4.0
+        elif (e20 / e60 - 1) > -0.008 and ind["ema20_rising"]:
+            c1 += 2.0
+    bbp = ind["bb_percent"]
+    if bbp is None:
+        c2 = 5.0
+    elif bbp >= 1.0:
+        c2 = 9.0
+    elif bbp >= 0.8:
+        c2 = 10.0
+    elif bbp >= 0.6:
+        c2 = 8.0
+    elif bbp >= 0.4:
+        c2 = 5.0
+    elif bbp >= 0.2:
+        c2 = 3.0
+    else:
+        c2 = 1.5
+    slope = ind["ema20_slope"]
+    if slope is None:
+        c3 = 2.5
+    else:
+        c3 = 5.0 * clamp((slope + 0.015) / 0.03, 0.0, 1.0)
+    trend_score = c1 + c2 + c3
+
+    # ---- D. 모멘텀·보조지표 (25)
+    r = ind["rsi"]
+    rd = ind["rsi_delta"]
+    falling = rd < 0
+    if r is None:
+        d1 = 6.0
+    elif r < 25:
+        d1 = 3.0 if falling else 7.0
+    elif r < 35:
+        d1 = 6.0 if falling else 11.0
+    elif r < 55:
+        d1 = 7.0 if falling else 12.0
+    elif r < 65:
+        d1 = 6.5 if falling else 11.0
+    elif r < 75:
+        d1 = 4.5 if falling else 7.0
+    elif r < 85:
+        d1 = 2.0 if falling else 3.5
+    else:
+        d1 = 1.5
+
+    hl = ind["macd_hist"]
+    ml = ind["macd_line"]
+    if hl is None:
+        d2 = 5.0
+    else:
+        d2 = 0.0
+        if hl > 0:
+            d2 += 6.0
+        if ind["hist_rising"]:
+            d2 += 3.0
+        if ind["macd_state"] == "cross_up":
+            d2 += 2.0
+        if ml is not None and ml > 0:
+            d2 += 2.0
+        if hl <= 0 and ind["hist_rising2"]:
+            d2 += 4.0
+        d2 = min(13.0, d2)
+    momentum_score = min(25.0, d1 + d2)
+
+    total = volume_score + interest_score + trend_score + momentum_score
+    total = round(clamp(total, 0.0, 100.0), 1)
+    if total >= 75:
+        grade, grade_key = "강한 급등 신호", "strong"
+    elif total >= 60:
+        grade, grade_key = "관심 확대", "watch"
+    elif total >= 45:
+        grade, grade_key = "보통", "neutral"
+    else:
+        grade, grade_key = "약세·관망", "weak"
+
+    return {
+        "total": total,
+        "grade": grade,
+        "grade_key": grade_key,
+        "volume": round(volume_score, 1),
+        "interest": round(interest_score, 1),
+        "trend": round(trend_score, 1),
+        "momentum": round(momentum_score, 1),
+    }
+
+
+def score_details(t, ind, fng, value_rank):
+    """Human readable lines for the four score categories."""
+    bbp = ind["bb_percent"]
+    r = ind["rsi"]
+    r3 = ind["recent_vol_mult"] or 0
+    vol_detail = f"24h 거래대금 {won_short(t['value_24h'])}원 · 최근 3시간 거래대금 {r3:.1f}배"
+    interest_detail = (
+        f"거래대금 {value_rank}위 · 24h {t['change_24h']:+.2f}%"
+        + (f" · 공포탐욕 {fng['value']}" if fng.get("value") is not None else "")
+    )
+    e5, e20, e60 = ind["ema5"], ind["ema20"], ind["ema60"]
+    if e5 and e20 and e60 and e5 > e20 > e60:
+        ema_txt = "EMA 정배열"
+    elif e5 and e20 and e5 > e20:
+        ema_txt = "EMA 5>20"
+    elif ind["ema_cross_soon"]:
+        ema_txt = "EMA 골든크로스 임박"
+    else:
+        ema_txt = "EMA 역배열"
+    bb_txt = f"볼린저 {bbp * 100:.0f}%" if bbp is not None else "볼린저 -"
+    trend_detail = f"{ema_txt} · {bb_txt}"
+    r_txt = f"RSI {r:.1f} {ind['rsi_state']}" if r is not None else "RSI -"
+    m_txt = {
+        "golden": "MACD 골든크로스",
+        "cross_up": "MACD 골든크로스 발생",
+        "bull": "MACD 양수",
+        "bear": "MACD 음수",
+        "n/a": "MACD -",
+    }.get(ind["macd_state"], "MACD -")
+    momentum_detail = f"{r_txt} · {m_txt}"
+    return [
+        {"key": "volume", "label": "거래량 폭발력", "score": None, "max": 30, "detail": vol_detail},
+        {"key": "interest", "label": "시장 관심도·심리", "score": None, "max": 20, "detail": interest_detail},
+        {"key": "trend", "label": "추세·차트 패턴", "score": None, "max": 25, "detail": trend_detail},
+        {"key": "momentum", "label": "모멘텀·보조지표", "score": None, "max": 25, "detail": momentum_detail},
+    ]
+
+
+def build_reasons(t, ind, fng, value_rank):
+    reasons = []
+    r3 = ind["recent_vol_mult"] or 0
+    vm = ind["vol_mult"] or 0
+    if t["value_24h"] >= 5e9:
+        reasons.append(f"24h 거래대금 {won_short(t['value_24h'])}원으로 KRW 마켓 {value_rank}위 — 수급이 몰려 있음")
+    elif t["value_24h"] >= 5e8:
+        reasons.append(f"24h 거래대금 {won_short(t['value_24h'])}원(시장 {value_rank}위)으로 거래가 활발한 편")
+    if r3 >= 1.5:
+        reasons.append(f"최근 3시간 평균 거래대금이 직전 20시간 평균의 {r3:.1f}배 — 거래량 급증")
+    elif vm >= 1.5:
+        reasons.append(f"직전 60분 거래대금이 20시간 평균의 {vm:.1f}배 — 거래량 유입")
+    e5, e20, e60 = ind["ema5"], ind["ema20"], ind["ema60"]
+    if e5 and e20 and e60:
+        if e5 > e20 > e60:
+            reasons.append("EMA 5·20·60 정배열 — 단기·중기 추세 모두 상승")
+        elif e5 > e20:
+            reasons.append("EMA 5선이 20선 위 — 단기 반등 추세")
+        elif ind["ema_cross_soon"]:
+            reasons.append("EMA 5선이 20선에 근접 — 골든크로스 임박")
+    bbp = ind["bb_percent"]
+    if bbp is not None:
+        if bbp >= 1.0:
+            reasons.append(f"볼린저밴드 상단 돌파 (밴드 내 위치 {bbp * 100:.0f}%)")
+        elif bbp >= 0.8:
+            reasons.append(f"볼린저밴드 상단 부근(밴드 내 위치 {bbp * 100:.0f}%)에서 강세")
+        elif bbp <= 0.2:
+            reasons.append(f"볼린저밴드 하단 부근(밴드 내 위치 {bbp * 100:.0f}%) — 기술적 반등 자리")
+    bw_pct = ind["bb_width_pctile"]
+    if bw_pct is not None and bw_pct <= 0.2:
+        reasons.append(f"볼린저 밴드 폭이 최근 60시간 중 하위 {max(1, round(bw_pct * 100))}% — 변동성 수축 후 확장 대기")
+    r = ind["rsi"]
+    if r is not None:
+        if r < 35 and ind["rsi_delta"] > 0:
+            reasons.append(f"RSI(14) {r:.1f} — 과매도 구간에서 반등 시작")
+        elif 35 <= r < 65 and ind["rsi_delta"] > 0:
+            reasons.append(f"RSI(14) {r:.1f} — 중립~강세 구간에서 상승 전환")
+        elif 35 <= r < 65:
+            reasons.append(f"RSI(14) {r:.1f} — 중립권, 추가 상승 여력")
+        elif r >= 70:
+            reasons.append(f"RSI(14) {r:.1f} — 강한 매수세(과열 주의 구간)")
+    if ind["macd_state"] == "golden":
+        reasons.append("MACD 골든크로스 상태" + (" · 히스토그램 확대" if ind["hist_rising"] else ""))
+    elif ind["macd_state"] == "cross_up":
+        reasons.append("MACD 최근 골든크로스 발생 — 상승 모멘텀 전환")
+    elif ind["hist_rising2"]:
+        reasons.append("MACD 히스토그램 2봉 연속 개선 — 하락 모멘텀 둔화")
+    if fng.get("value") is not None and fng["value"] <= 25:
+        reasons.append(f"공포·탐욕 지수 {fng['value']}({fng.get('label', '')}) — 시장 공포가 극단이라 역발상 반등 후보 맥락")
+    if not reasons:
+        reasons.append("현재 뚜렷한 기술적 신호는 아직 없음 — 거래량·추세 확인 필요")
+    return reasons[:6]
+
+
+def build_risks(t, ind, fng):
+    risks = []
+    ch = t["change_24h"]
+    if ch >= 30:
+        risks.append(f"24시간 {ch:+.1f}% 급등 — 차익 실현 매물이 나올 수 있음")
+    elif ch >= 15:
+        risks.append(f"24시간 {ch:+.1f}% 상승 — 단기 과열 가능성")
+    elif ch <= -10:
+        risks.append(f"24시간 {ch:+.1f}% 하락 — 하락 추세 지속 위험")
+    r = ind["rsi"]
+    if r is not None and r >= 70:
+        risks.append(f"RSI {r:.1f}로 과매수 구간 — 조정 가능성")
+    if t["value_24h"] < 10e8:
+        risks.append(f"24h 거래대금 {won_short(t['value_24h'])}원 — 유동성이 얇아 슬리피지·급변동 위험")
+    if ind["ema60"] and t["price"] < ind["ema60"]:
+        risks.append("현재가가 EMA 60선 아래 — 중기 추세는 아직 약세")
+    bw_pct = ind["bb_width_pctile"]
+    if bw_pct is not None and bw_pct >= 0.85:
+        risks.append("볼린저 밴드가 크게 확장된 상태 — 변동성이 높음")
+    if ind["macd_hist"] is not None and ind["macd_hist"] < 0:
+        risks.append("MACD 히스토그램이 음수 — 단기 모멘텀 약함")
+    if ind["recent_vol_mult"] is not None and ind["recent_vol_mult"] < 0.8:
+        risks.append(f"최근 3시간 거래대금이 20시간 평균의 {ind['recent_vol_mult']:.1f}배로 부진")
+    if fng.get("value") is not None and fng["value"] <= 25:
+        risks.append(f"공포·탐욕 지수 {fng['value']}({fng.get('label', '')}) — 시장 전반이 약세")
+    if fng.get("value") is not None and fng["value"] >= 75:
+        risks.append(f"공포·탐욕 지수 {fng['value']}({fng.get('label', '')}) — 시장 과열 국면")
+    risks.append("기술적 지표는 후행 지표로, 급등 후 급락이나 가짜 신호가 나올 수 있음")
+    return risks[:5]
+
+
+def build_summary(ind):
+    parts = []
+    r3 = ind["recent_vol_mult"] or 0
+    vm = ind["vol_mult"] or 0
+    if r3 >= 1.5:
+        parts.append(f"거래량 {r3:.1f}배")
+    elif vm >= 1.3:
+        parts.append(f"거래량 {vm:.1f}배")
+    if ind["bb_percent"] is not None and ind["bb_percent"] >= 0.8:
+        parts.append("볼린저 상단")
+    if ind["macd_state"] in ("golden", "cross_up"):
+        parts.append("MACD 골든")
+    if ind["rsi"] is not None:
+        parts.append(f"RSI {ind['rsi']:.0f}")
+    if ind["ema5"] and ind["ema20"] and ind["ema60"] and ind["ema5"] > ind["ema20"] > ind["ema60"]:
+        parts.append("정배열")
+    return " · ".join(parts) if parts else "뚜렷한 신호 없음"
+
+
+# ---------------------------------------------------------------- pattern matching
+
+def detect_surge(hourly, lookback=18):
+    """Find the launch (base breakout) and the top of the recent biggest run-up.
+
+    The peak is searched inside the last `lookback` hourly bars. The launch is
+    the first bar in the 48 hours before the peak that closes above the prior
+    24-bar high by 1.5% and still leads to the peak with at least a 12% gain.
+    The 24 bars before the launch bar become the pre-surge pattern window.
+    Requires 24 completed bars before the launch so the full window exists.
+    """
+    n = len(hourly)
+    if n < 36:
+        return None
+    closes = [c["c"] for c in hourly]
+    lo_peak = max(PATTERN_LEN + 1, n - lookback)
+    if lo_peak >= n:
+        return None
+    peak_idx = max(range(lo_peak, n), key=lambda i: closes[i])
+    lo = max(PATTERN_LEN, peak_idx - 48)
+    launch = None
+    for s in range(lo, peak_idx):
+        pre = closes[s - PATTERN_LEN : s]
+        if not pre:
+            continue
+        if closes[s] > max(pre) * 1.015 and closes[peak_idx] / closes[s] - 1 >= 0.12:
+            launch = s
+            break
+    if launch is None:
+        base_lo = max(0, peak_idx - 24)
+        s = min(range(base_lo, peak_idx), key=lambda i: closes[i])
+        if s < PATTERN_LEN or closes[peak_idx] / closes[s] - 1 < 0.08:
+            return None
+        launch = s
+    gain = closes[peak_idx] / closes[launch] - 1
+    return {"start_idx": launch, "peak_idx": peak_idx, "gain": gain}
+
+
+def window_features(hourly, inds, start, end, bw_lookback=48):
+    seg = hourly[start:end]
+    closes = [c["c"] for c in seg]
+    vols = [c["a"] for c in seg]
+    base = closes[0]
+    price_series = [round((c / base - 1) * 100, 2) for c in closes]
+    mv = mean(vols) or 1.0
+    vol_series = [round(v / mv, 2) for v in vols]
+    i_end = end - 1
+    rsi_end = inds["rsi"][i_end]
+    bw_end = inds["bb_width"][i_end]
+    bw_pct = percentile_rank(inds["bb_width"], i_end, bw_lookback)
+    bbp_end = inds["bb_percent"][i_end]
+    e5, e20, e60 = inds["ema5"][i_end], inds["ema20"][i_end], inds["ema60"][i_end]
+    ema_spread = abs(e5 / e20 - 1) if (e5 and e20) else None
+    ema_mid_spread = abs(e20 / e60 - 1) if (e20 and e60) else None
+    early = vols[:-6]
+    late = vols[-6:]
+    vol_trend = (mean(late) / mean(early)) if (early and mean(early) > 0) else 1.0
+    v6 = mean(vols[-6:])
+    vp6 = mean(vols[-12:-6])
+    vol_recent_ratio = (v6 / vp6) if vp6 > 0 else 1.0
+    rets = [closes[i] / closes[i - 1] - 1 for i in range(1, len(closes))]
+    vola = stdev(rets) * 100
+    vola_ratio = (stdev(rets[-6:]) / stdev(rets[:-6])) if len(rets) > 12 and stdev(rets[:-6]) > 0 else 1.0
+    return {
+        "start": start,
+        "end": end,
+        "start_time": seg[0]["t"],
+        "end_time": seg[-1]["t"],
+        "price_series": price_series,
+        "vol_series": vol_series,
+        "ret": (closes[-1] / base - 1) * 100,
+        "rsi": rsi_end,
+        "bb_width": bw_end,
+        "bb_width_pct": bw_pct,
+        "bb_percent": bbp_end,
+        "ema_spread": ema_spread,
+        "ema_mid_spread": ema_mid_spread,
+        "ema_align": bool(e5 and e20 and e5 > e20),
+        "vol_trend": vol_trend,
+        "vol_recent_ratio": vol_recent_ratio,
+        "vola": vola,
+        "vola_ratio": vola_ratio,
+    }
+
+
+def pearson(a, b):
+    n = min(len(a), len(b))
+    if n < 4:
+        return 0.0
+    a = a[:n]
+    b = b[:n]
+    ma = sum(a) / n
+    mb = sum(b) / n
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((y - mb) ** 2 for y in b)
+    if va <= 1e-12 or vb <= 1e-12:
+        return 0.0
+    cov = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+    return clamp(cov / math.sqrt(va * vb), -1.0, 1.0)
+
+
+def zlog(vol_series):
+    return [math.log(max(v, 0.01)) for v in vol_series]
+
+
+def smooth(seq, k=3):
+    out = []
+    for i in range(len(seq)):
+        lo = max(0, i - k + 1)
+        out.append(sum(seq[lo : i + 1]) / (i - lo + 1))
+    return out
+
+
+def sim_abs(a, b, scale):
+    return max(0.0, 1.0 - abs(a - b) / scale)
+
+
+def sim_log(a, b, scale):
+    return max(0.0, 1.0 - abs(math.log(max(a, 1e-6) / max(b, 1e-6))) / scale)
+
+
+def pattern_parts(cur, lead):
+    """Similarity components between a current window and a leader's pre-surge window.
+
+    - price_shape: normalized price path correlation (smoothed + raw), window
+      return and volatility similarity
+    - volume_sim: volume-curve correlation and late/early volume growth similarity
+    - setup_sim: RSI level, Bollinger squeeze, band position, EMA convergence,
+      volatility contraction and EMA alignment
+    """
+    corr_raw = pearson(cur["price_series"], lead["price_series"])
+    corr_smooth = pearson(smooth(cur["price_series"]), smooth(lead["price_series"]))
+    corr_p = 0.5 * corr_raw + 0.5 * corr_smooth
+    corr_v = pearson(zlog(cur["vol_series"]), zlog(lead["vol_series"]))
+    ret_sim = sim_abs(cur["ret"], lead["ret"], 12.0)
+    vola_cur = cur["vola"] if cur["vola"] is not None else 1.0
+    vola_lead = lead["vola"] if lead["vola"] is not None else 1.0
+    vola_sim = sim_log(vola_cur + 0.05, vola_lead + 0.05, 1.2)
+    price_shape = 0.62 * max(0.0, corr_p) + 0.23 * ret_sim + 0.15 * vola_sim
+
+    vt_cur = clamp(cur["vol_trend"], 0.05, 20.0)
+    vt_lead = clamp(lead["vol_trend"], 0.05, 20.0)
+    vt_sim = sim_log(vt_cur, vt_lead, 1.0)
+    volume_sim = 0.35 * max(0.0, corr_v) + 0.65 * vt_sim
+
+    rsi_sim = sim_abs(cur["rsi"] if cur["rsi"] is not None else 50.0, lead["rsi"] if lead["rsi"] is not None else 50.0, 30.0)
+    cb = cur["bb_width_pct"] if cur["bb_width_pct"] is not None else 0.5
+    lb = lead["bb_width_pct"] if lead["bb_width_pct"] is not None else 0.5
+    if lb <= 0.30:
+        # the leader was in a Bollinger squeeze: the coin must also be tight now
+        squeeze_sim = clamp(1.0 - max(0.0, cb - 0.35) / 0.65, 0.0, 1.0)
+    else:
+        squeeze_sim = 1.0 - abs(cb - lb)
+    bp_cur = cur["bb_percent"] if cur["bb_percent"] is not None else 0.5
+    bp_lead = lead["bb_percent"] if lead["bb_percent"] is not None else 0.5
+    bbpos_sim = max(0.0, 1.0 - abs(bp_cur - bp_lead))
+    ema_cur = cur["ema_spread"] if cur["ema_spread"] is not None else 0.02
+    ema_lead = lead["ema_spread"] if lead["ema_spread"] is not None else 0.02
+    ema_sim = max(0.0, 1.0 - abs(ema_cur - ema_lead) / 0.03)
+    vr_cur = clamp(cur["vola_ratio"] if cur["vola_ratio"] is not None else 1.0, 0.05, 10.0)
+    vr_lead = clamp(lead["vola_ratio"] if lead["vola_ratio"] is not None else 1.0, 0.05, 10.0)
+    vr_sim = sim_log(vr_cur, vr_lead, 0.8)
+    align_sim = 1.0 if cur["ema_align"] == lead["ema_align"] else 0.25
+    setup_sim = (
+        0.16 * rsi_sim
+        + 0.22 * squeeze_sim
+        + 0.10 * bbpos_sim
+        + 0.10 * ema_sim
+        + 0.12 * vr_sim
+        + 0.10 * vola_sim
+        + 0.07 * align_sim
+        + 0.13 * ret_sim
+    )
+    return {
+        "price_shape": price_shape,
+        "volume_sim": volume_sim,
+        "setup_sim": setup_sim,
+        "corr_price": corr_raw,
+        "corr_vol": corr_v,
+    }
+
+
+def match_pattern(cur, lead):
+    p = pattern_parts(cur, lead)
+    parts = [max(p["price_shape"], 0.01), max(p["volume_sim"], 0.01), max(p["setup_sim"], 0.01)]
+    raw = (parts[0] ** 0.36) * (parts[1] ** 0.20) * (parts[2] ** 0.44)
+    similarity = int(round(clamp(raw * 112.0, 0.0, 99.0)))
+    return {
+        "similarity": similarity,
+        "correlation": round(p["corr_price"], 2),
+        "vol_correlation": round(p["corr_vol"], 2),
+        "indicator_similarity": int(round(clamp(p["setup_sim"], 0.0, 1.0) * 100)),
+    }
+
+
+def common_signals(cur, lead, cur_name, lead_name):
+    sigs = []
+
+    def add(title, detail):
+        sigs.append({"title": title, "detail": detail})
+
+    # 1) volume
+    if cur["vol_trend"] >= 1.12 and lead["vol_trend"] >= 1.12:
+        add(
+            "거래량 점진적 유입",
+            f"후반 6시간 평균 거래대금이 전반 대비 {cur_name} {cur['vol_trend']:.2f}배 · {lead_name} {lead['vol_trend']:.2f}배",
+        )
+    elif cur["vol_trend"] >= 1.3:
+        add("거래량 선행 유입", f"후반 6시간 평균 거래대금이 전반 대비 {cur['vol_trend']:.2f}배로 증가")
+    elif cur["vol_recent_ratio"] >= 1.5:
+        add("최근 거래량 재유입", f"최근 6시간 평균 거래대금이 직전 6시간의 {cur['vol_recent_ratio']:.1f}배")
+    elif cur["vol_trend"] <= 0.6 and lead["vol_trend"] <= 0.6:
+        add("거래량 말라붙은 관망세", f"후반 6시간 평균 거래대금이 전반 대비 {cur['vol_trend']:.2f}배로 감소")
+
+    # 2) Bollinger squeeze / breakout
+    if cur["bb_width_pct"] is not None and lead["bb_width_pct"] is not None:
+        if cur["bb_width_pct"] <= 0.35 and lead["bb_width_pct"] <= 0.35:
+            add(
+                "볼린저 밴드 수축(변동성 응축)",
+                f"밴드 폭이 최근 48시간 대비 {cur_name} 하위 {max(1, round(cur['bb_width_pct'] * 100))}% · "
+                f"{lead_name} 하위 {max(1, round(lead['bb_width_pct'] * 100))}%",
+            )
+    if cur["bb_percent"] is not None and cur["bb_percent"] >= 0.75:
+        lead_bb = f" · 급등 직전 {lead['bb_percent'] * 100:.0f}%" if lead["bb_percent"] is not None else ""
+        add("볼린저 밴드 상단 접근", f"현재 밴드 내 위치 {cur['bb_percent'] * 100:.0f}%{lead_bb}")
+    elif cur["bb_percent"] is not None and cur["bb_percent"] <= 0.35 and lead["bb_percent"] is not None and lead["bb_percent"] <= 0.45:
+        add("볼린저 하단권(과매도 자리)", f"밴드 내 위치 {cur_name} {cur['bb_percent'] * 100:.0f}% · {lead_name} {lead['bb_percent'] * 100:.0f}%")
+
+    # 3) RSI
+    if cur["rsi"] is not None and lead["rsi"] is not None:
+        cr, lr = cur["rsi"], lead["rsi"]
+        if cr < 38 and lr < 45:
+            add("RSI 과매도 반등 구간", f"RSI(14) {cur_name} {cr:.1f} · {lead_name} {lr:.1f}")
+        elif 38 <= cr <= 65 and 38 <= lr <= 65:
+            add("RSI 중립권 반등 자리", f"RSI(14) {cur_name} {cr:.1f} · {lead_name} {lr:.1f}")
+        elif cr >= 60 and lr >= 60:
+            add("RSI 강세 구간", f"RSI(14) {cur_name} {cr:.1f} · {lead_name} {lr:.1f}")
+
+    # 4) EMA convergence / alignment
+    if cur["ema_spread"] is not None and lead["ema_spread"] is not None:
+        if cur["ema_spread"] <= 0.015 and lead["ema_spread"] <= 0.015:
+            add(
+                "EMA 5·20선 수렴",
+                f"이평선 간격 {cur_name} {cur['ema_spread'] * 100:.2f}% · {lead_name} {lead['ema_spread'] * 100:.2f}%",
+            )
+    if cur["ema_align"]:
+        add("EMA 5선이 20선 위", "단기 이평선이 위로 올라선 상태" + (" (정배열)" if lead["ema_align"] else ""))
+
+    # 5) price flow correlation
+    corr = 0.5 * pearson(cur["price_series"], lead["price_series"]) + 0.5 * pearson(smooth(cur["price_series"]), smooth(lead["price_series"]))
+    if corr >= 0.35:
+        add("가격 흐름 상관도 높음", f"정규화 가격 곡선 상관계수 {corr:.2f} — 급등 직전과 비슷한 흐름")
+
+    # 6) window return
+    if -6 <= cur["ret"] <= 15 and -6 <= lead["ret"] <= 15:
+        add("급등 전 완만한 횡보·우상향", f"24시간 수익률 {cur_name} {cur['ret']:+.1f}% · {lead_name} {lead['ret']:+.1f}%")
+
+    return sigs[:5]
+
+
+def leader_pattern(hourly, inds, surge, sym, name, t, gain_7d, kind):
+    start_idx = surge["start_idx"]
+    peak_idx = surge["peak_idx"]
+    win = window_features(hourly, inds, start_idx - PATTERN_LEN, start_idx)
+    spike_time = hourly[peak_idx]["t"]
+    traits = []
+    if win["bb_width_pct"] is not None and win["bb_width_pct"] <= 0.35:
+        traits.append(f"볼린저 밴드 수축(하위 {max(1, round(win['bb_width_pct'] * 100))}%)")
+    elif win["bb_percent"] is not None and win["bb_percent"] <= 0.35:
+        traits.append("볼린저 하단권(과매도 자리)")
+    elif win["bb_percent"] is not None and win["bb_percent"] >= 0.75:
+        traits.append("볼린저 상단 근접")
+    if win["vol_trend"] >= 1.12:
+        traits.append(f"거래량 점진 증가({win['vol_trend']:.2f}배)")
+    elif win["vol_trend"] <= 0.6:
+        traits.append("거래량 말라붙음(관망세)")
+    if win["rsi"] is not None:
+        r = win["rsi"]
+        zone = "과매도" if r < 35 else ("중립" if r < 55 else ("강세" if r < 70 else "과열"))
+        traits.append(f"RSI {r:.0f} ({zone})")
+    if win["ema_spread"] is not None and win["ema_spread"] <= 0.015:
+        traits.append("EMA 5·20선 수렴")
+    if win["vola_ratio"] is not None and win["vola_ratio"] <= 0.6:
+        traits.append("최근 6시간 변동성 수축")
+    if win["ret"] is not None and -8 <= win["ret"] <= 8:
+        traits.append(f"완만한 흐름({win['ret']:+.1f}%)")
+    if not traits:
+        traits.append("뚜렷한 공통 특징 없음")
+    return {
+        "symbol": sym,
+        "name": name,
+        "kind": kind,
+        "gain_24h": round(t["change_24h"], 2),
+        "gain_7d": round(gain_7d, 1) if gain_7d is not None else None,
+        "price": price_round(t["price"]),
+        "value_24h": t["value_24h"],
+        "surge_pct": round(surge["gain"] * 100, 1),
+        "surge_start_time": hourly[start_idx]["t"],
+        "surge_peak_time": spike_time,
+        "window_label": f"{fmt_time(win['start_time'])} ~ {fmt_time(win['end_time'])}",
+        "traits": traits,
+        "series": win["price_series"],
+        "vol_series": win["vol_series"],
+        "features": win,
+        "label": (
+            f"최근 24시간 +{t['change_24h']:.1f}% 급등"
+            if kind == "24h"
+            else f"최근 7일 +{gain_7d:.1f}% 급등"
+            if gain_7d is not None
+            else f"최근 24시간 +{t['change_24h']:.1f}% 급등"
+        ),
+    }
+
+
+def fmt_time(t_str):
+    # "2026-12-28T15:00:00" -> "12/28 15:00"
+    try:
+        return f"{t_str[5:7]}/{t_str[8:10]} {t_str[11:16]}"
+    except Exception:
+        return t_str
+
+
+def _fmt_day(d_str):
+    # "2026-11-12" -> "11/12"
+    try:
+        return f"{d_str[5:7]}/{d_str[8:10]}"
+    except Exception:
+        return d_str
+
+
+# ---------------------------------------------------------------- 3-month daily surge pattern library
+
+def _parse_day(t_str):
+    return datetime.strptime(t_str[:10], "%Y-%m-%d").date()
+
+
+def detect_daily_surges(daily, lookback_days=SURGE3M_WINDOW_DAYS, max_fwd=SURGE3M_MAX_FWD, min_gain=SURGE3M_MIN_GAIN):
+    """Find 1~5 day runs of +30% or more whose launch falls inside the recent 90 days."""
+    n = len(daily)
+    if n < PATTERN_3M_DAYS + 3:
+        return []
+    closes = [c["c"] for c in daily]
+    cutoff = _parse_day(daily[-1]["t"]) - timedelta(days=lookback_days)
+    first_i = 0
+    for idx, c in enumerate(daily):
+        if _parse_day(c["t"]) >= cutoff:
+            first_i = idx
+            break
+    i = max(PATTERN_3M_DAYS, first_i)
+    cases = []
+    while i <= n - 2:
+        fwd = list(range(i + 1, min(n, i + max_fwd + 1)))
+        if not fwd:
+            break
+        peak_j = max(fwd, key=lambda j: closes[j])
+        gain = (closes[peak_j] / closes[i] - 1.0) if closes[i] > 0 else 0.0
+        if gain >= min_gain:
+            cases.append({"base_idx": i, "peak_idx": peak_j, "gain": gain, "days": peak_j - i})
+            i = peak_j + 1  # skip past this run so the same move is not counted twice
+        else:
+            i += 1
+    return cases
+
+
+def classify_3m_case(win):
+    vt = win.get("vol_trend") or 1.0
+    ret = win.get("ret") or 0.0
+    rsi = win.get("rsi")
+    bbp = win.get("bb_percent")
+    if vt >= 1.35 and -10.0 <= ret <= 15.0:
+        return "거래량 선행형"
+    if ret <= -5.0 or (bbp is not None and bbp <= 0.30 and (rsi is None or rsi < 50)) or (rsi is not None and rsi < 38):
+        return "바닥 반등형"
+    return "박스권 돌파형"
+
+
+def traits_3m(win):
+    traits = []
+    if win["bb_width_pct"] is not None and win["bb_width_pct"] <= 0.35:
+        traits.append(f"볼린저 밴드 수축(60일 하위 {max(1, round(win['bb_width_pct'] * 100))}%)")
+    elif win["bb_percent"] is not None and win["bb_percent"] <= 0.35:
+        traits.append("볼린저 하단권(과매도 자리)")
+    elif win["bb_percent"] is not None and win["bb_percent"] >= 0.75:
+        traits.append("볼린저 상단 근접")
+    if win["vol_trend"] >= 1.15:
+        traits.append(f"거래대금 점진 유입({win['vol_trend']:.2f}배)")
+    elif win["vol_trend"] <= 0.65:
+        traits.append("거래대금 말라붙음(관망세)")
+    if win["rsi"] is not None:
+        r = win["rsi"]
+        zone = "과매도" if r < 35 else ("중립" if r < 55 else ("강세" if r < 70 else "과열"))
+        traits.append(f"RSI {r:.0f} ({zone})")
+    if win["ema_spread"] is not None and win["ema_spread"] <= 0.02:
+        traits.append("EMA 5·20선 수렴")
+    if win.get("ema_mid_spread") is not None and win["ema_mid_spread"] <= 0.03:
+        traits.append("EMA 20·60선 수렴")
+    ret = win["ret"]
+    if ret is not None:
+        if -8 <= ret <= 8:
+            traits.append(f"완만한 흐름({ret:+.1f}%)")
+        elif ret > 8:
+            traits.append(f"상승 추세 지속({ret:+.1f}%)")
+        elif ret <= -8:
+            traits.append(f"조정 후 반등({ret:+.1f}%)")
+    if not traits:
+        traits.append("뚜렷한 공통 특징 없음")
+    return traits[:5]
+
+
+def pattern_parts_daily(cur, lead):
+    """Similarity components for 14-day daily windows before a surge."""
+    corr_raw = pearson(cur["price_series"], lead["price_series"])
+    corr_smooth = pearson(smooth(cur["price_series"]), smooth(lead["price_series"]))
+    corr_p = 0.5 * corr_raw + 0.5 * corr_smooth
+    corr_v = pearson(zlog(cur["vol_series"]), zlog(lead["vol_series"]))
+    ret_sim = sim_abs(cur["ret"], lead["ret"], 18.0)
+    vola_cur = cur["vola"] if cur["vola"] is not None else 2.0
+    vola_lead = lead["vola"] if lead["vola"] is not None else 2.0
+    vola_sim = sim_log(vola_cur + 0.5, vola_lead + 0.5, 1.2)
+    price_shape = 0.60 * max(0.0, corr_p) + 0.25 * ret_sim + 0.15 * vola_sim
+
+    vt_cur = clamp(cur["vol_trend"], 0.05, 20.0)
+    vt_lead = clamp(lead["vol_trend"], 0.05, 20.0)
+    vt_sim = sim_log(vt_cur, vt_lead, 1.0)
+    volume_sim = 0.35 * max(0.0, corr_v) + 0.65 * vt_sim
+
+    rsi_sim = sim_abs(
+        cur["rsi"] if cur["rsi"] is not None else 50.0,
+        lead["rsi"] if lead["rsi"] is not None else 50.0,
+        35.0,
+    )
+    cb = cur["bb_width_pct"] if cur["bb_width_pct"] is not None else 0.5
+    lb = lead["bb_width_pct"] if lead["bb_width_pct"] is not None else 0.5
+    if lb <= 0.30:
+        squeeze_sim = clamp(1.0 - max(0.0, cb - 0.35) / 0.65, 0.0, 1.0)
+    else:
+        squeeze_sim = 1.0 - abs(cb - lb)
+    bp_cur = cur["bb_percent"] if cur["bb_percent"] is not None else 0.5
+    bp_lead = lead["bb_percent"] if lead["bb_percent"] is not None else 0.5
+    bbpos_sim = max(0.0, 1.0 - abs(bp_cur - bp_lead))
+    ema_cur = cur["ema_spread"] if cur["ema_spread"] is not None else 0.03
+    ema_lead = lead["ema_spread"] if lead["ema_spread"] is not None else 0.03
+    ema_sim = max(0.0, 1.0 - abs(ema_cur - ema_lead) / 0.05)
+    ema2_cur = cur.get("ema_mid_spread") if cur.get("ema_mid_spread") is not None else 0.05
+    ema2_lead = lead.get("ema_mid_spread") if lead.get("ema_mid_spread") is not None else 0.05
+    ema2_sim = max(0.0, 1.0 - abs(ema2_cur - ema2_lead) / 0.08)
+    vr_cur = clamp(cur["vola_ratio"] if cur["vola_ratio"] is not None else 1.0, 0.05, 10.0)
+    vr_lead = clamp(lead["vola_ratio"] if lead["vola_ratio"] is not None else 1.0, 0.05, 10.0)
+    vr_sim = sim_log(vr_cur, vr_lead, 0.8)
+    align_sim = 1.0 if cur["ema_align"] == lead["ema_align"] else 0.25
+    setup_sim = (
+        0.16 * rsi_sim
+        + 0.21 * squeeze_sim
+        + 0.11 * bbpos_sim
+        + 0.09 * ema_sim
+        + 0.07 * ema2_sim
+        + 0.09 * vr_sim
+        + 0.07 * vola_sim
+        + 0.08 * align_sim
+        + 0.12 * ret_sim
+    )
+    return {
+        "price_shape": price_shape,
+        "volume_sim": volume_sim,
+        "setup_sim": setup_sim,
+        "corr_price": corr_raw,
+        "corr_vol": corr_v,
+    }
+
+
+def match_pattern_daily(cur, lead):
+    p = pattern_parts_daily(cur, lead)
+    parts = [max(p["price_shape"], 0.01), max(p["volume_sim"], 0.01), max(p["setup_sim"], 0.01)]
+    raw = (parts[0] ** 0.36) * (parts[1] ** 0.20) * (parts[2] ** 0.44)
+    similarity = int(round(clamp(raw * 112.0, 0.0, 99.0)))
+    return {
+        "similarity": similarity,
+        "correlation": round(p["corr_price"], 2),
+        "vol_correlation": round(p["corr_vol"], 2),
+        "indicator_similarity": int(round(clamp(p["setup_sim"], 0.0, 1.0) * 100)),
+    }
+
+
+def common_signals_3m(cur, lead, cur_name, lead_name, pattern_type):
+    sigs = []
+
+    def add(title, detail):
+        sigs.append({"title": title, "detail": detail})
+
+    type_line = {
+        "박스권 돌파형": ("박스권 돌파형 사례", "좁은 박스권·이평선 수렴 뒤 거래대금을 동반한 상단 돌파로 급등한 유형"),
+        "바닥 반등형": ("바닥 반등형 사례", "과매도·볼린저 하단권에서 반등을 시작해 급등한 유형"),
+        "거래량 선행형": ("거래량 선행형 사례", "가격은 완만한데 거래대금이 먼저 늘어난 뒤 급등한 유형"),
+    }.get(pattern_type)
+    if type_line:
+        add(type_line[0], type_line[1])
+
+    if cur["vol_trend"] >= 1.15 and lead["vol_trend"] >= 1.15:
+        add(
+            "일봉 거래대금 점진 유입",
+            f"급등 전 14일 중 후반 6일 평균 거래대금이 전반 대비 {cur_name} {cur['vol_trend']:.2f}배 · {lead_name} {lead['vol_trend']:.2f}배",
+        )
+    elif cur["vol_trend"] >= 1.3:
+        add("일봉 거래대금 선행 유입", f"후반 6일 평균 거래대금이 전반 대비 {cur['vol_trend']:.2f}배로 증가")
+    elif cur["vol_recent_ratio"] >= 1.4:
+        add("최근 거래대금 재유입", f"최근 6일 평균 거래대금이 직전 6일의 {cur['vol_recent_ratio']:.1f}배")
+    elif cur["vol_trend"] <= 0.65 and lead["vol_trend"] <= 0.65:
+        add("거래대금 말라붙은 관망세", f"후반 6일 평균 거래대금이 전반 대비 {cur['vol_trend']:.2f}배로 감소")
+
+    if cur["bb_width_pct"] is not None and lead["bb_width_pct"] is not None:
+        if cur["bb_width_pct"] <= 0.35 and lead["bb_width_pct"] <= 0.35:
+            add(
+                "일봉 볼린저 밴드 수축(변동성 응축)",
+                f"밴드 폭이 최근 60일 대비 {cur_name} 하위 {max(1, round(cur['bb_width_pct'] * 100))}% · "
+                f"{lead_name} 하위 {max(1, round(lead['bb_width_pct'] * 100))}%",
+            )
+    if cur["bb_percent"] is not None and cur["bb_percent"] >= 0.75:
+        lead_bb = f" · 급등 직전 {lead['bb_percent'] * 100:.0f}%" if lead["bb_percent"] is not None else ""
+        add("볼린저 밴드 상단 접근", f"현재 밴드 내 위치 {cur['bb_percent'] * 100:.0f}%{lead_bb}")
+    elif cur["bb_percent"] is not None and cur["bb_percent"] <= 0.35 and lead["bb_percent"] is not None and lead["bb_percent"] <= 0.45:
+        add("볼린저 하단권(과매도 자리)", f"밴드 내 위치 {cur_name} {cur['bb_percent'] * 100:.0f}% · {lead_name} {lead['bb_percent'] * 100:.0f}%")
+
+    if cur["rsi"] is not None and lead["rsi"] is not None:
+        cr, lr = cur["rsi"], lead["rsi"]
+        if cr < 38 and lr < 45:
+            add("RSI 과매도 반등 구간", f"일봉 RSI(14) {cur_name} {cr:.1f} · {lead_name} {lr:.1f}")
+        elif 38 <= cr <= 65 and 38 <= lr <= 65:
+            add("RSI 중립권 반등 자리", f"일봉 RSI(14) {cur_name} {cr:.1f} · {lead_name} {lr:.1f}")
+        elif cr >= 60 and lr >= 60:
+            add("RSI 강세 구간", f"일봉 RSI(14) {cur_name} {cr:.1f} · {lead_name} {lr:.1f}")
+
+    if cur["ema_spread"] is not None and lead["ema_spread"] is not None:
+        if cur["ema_spread"] <= 0.02 and lead["ema_spread"] <= 0.02:
+            add(
+                "EMA 5·20선 수렴",
+                f"이평선 간격 {cur_name} {cur['ema_spread'] * 100:.2f}% · {lead_name} {lead['ema_spread'] * 100:.2f}%",
+            )
+    if cur.get("ema_mid_spread") is not None and lead.get("ema_mid_spread") is not None:
+        if cur["ema_mid_spread"] <= 0.03 and lead["ema_mid_spread"] <= 0.03:
+            add(
+                "EMA 20·60선 수렴",
+                f"중기 이평선 간격 {cur_name} {cur['ema_mid_spread'] * 100:.2f}% · {lead_name} {lead['ema_mid_spread'] * 100:.2f}%",
+            )
+    if cur["ema_align"]:
+        add("EMA 5선이 20선 위", "단기 이평선이 위로 올라선 상태" + (" (사례도 동일)" if lead["ema_align"] else ""))
+
+    corr = 0.5 * pearson(cur["price_series"], lead["price_series"]) + 0.5 * pearson(smooth(cur["price_series"]), smooth(lead["price_series"]))
+    if corr >= 0.4:
+        add("14일 가격 흐름 상관도 높음", f"정규화 가격 곡선 상관계수 {corr:.2f} — 급등 직전 사례와 비슷한 흐름")
+
+    if -8 <= cur["ret"] <= 12 and -8 <= lead["ret"] <= 12:
+        add("급등 전 완만한 횡보·우상향", f"14일 수익률 {cur_name} {cur['ret']:+.1f}% · {lead_name} {lead['ret']:+.1f}%")
+
+    return sigs[:5]
+
+
+def pattern_3m_payload(m, case, cur_win, signals):
+    return {
+        "ref_symbol": case["ref_symbol"],
+        "ref_name": case["ref_name"],
+        "surge_date": case["surge_date"],
+        "surge_date_label": case["surge_date_label"],
+        "surge_month": case["surge_month"],
+        "surge_peak_date": case["surge_peak_date"],
+        "surge_pct": case["surge_pct"],
+        "surge_days": case["surge_days"],
+        "pattern_type": case["pattern_type"],
+        "window_label": case["window_label"],
+        "similarity": m["similarity"],
+        "correlation": m["correlation"],
+        "vol_correlation": m["vol_correlation"],
+        "indicator_similarity": m["indicator_similarity"],
+        "label": f"3개월 급등[{case['ref_name']} {case['surge_month']}월 +{case['surge_pct']:.0f}%] {m['similarity']}% 유사",
+        "signals": signals,
+        "current_series": cur_win["price_series"],
+        "ref_series": case["series"],
+    }
+
+
+def public_leader_3m(c, rank):
+    return {
+        "rank": rank,
+        "symbol": c["ref_symbol"],
+        "name": c["ref_name"],
+        "surge_date": c["surge_date"],
+        "surge_date_label": c["surge_date_label"],
+        "surge_month": c["surge_month"],
+        "surge_peak_date": c["surge_peak_date"],
+        "surge_peak_label": c["surge_peak_label"],
+        "surge_pct": c["surge_pct"],
+        "surge_days": c["surge_days"],
+        "pattern_type": c["pattern_type"],
+        "window_label": c["window_label"],
+        "traits": c["traits"],
+        "series": c["series"],
+    }
+
+
+def select_leaders_3m(cases, max_n=8):
+    """Representative cases: biggest case of each type, then the largest cases from other coins."""
+    chosen = []
+    seen = set()
+    used_syms = set()
+
+    def take(c):
+        if c["key"] in seen:
+            return
+        seen.add(c["key"])
+        used_syms.add(c["ref_symbol"])
+        chosen.append(c)
+
+    for ptype in ("박스권 돌파형", "바닥 반등형", "거래량 선행형"):
+        top = next(
+            (c for c in cases if c["pattern_type"] == ptype and c["ref_symbol"] not in used_syms),
+            None,
+        ) or next((c for c in cases if c["pattern_type"] == ptype), None)
+        if top:
+            take(top)
+    for c in cases:
+        if len(chosen) >= max_n:
+            break
+        if c["ref_symbol"] in used_syms:
+            continue
+        take(c)
+    for c in cases:
+        if len(chosen) >= max_n:
+            break
+        take(c)
+    chosen.sort(key=lambda c: -c["surge_pct"])
+    return chosen[:max_n]
+
+
+def lib3m_empty():
+    return {
+        "generated_at": None,
+        "generated_label": None,
+        "universe": 0,
+        "coins_scanned": 0,
+        "cases_total": 0,
+        "by_type": {},
+        "cases": [],
+        "leaders": [],
+    }
+
+
+def build_library_3m(ticker=None, markets=None):
+    """Scan the top ~40 KRW coins' 110 daily bars and extract 90-day surge cases."""
+    if ticker is None:
+        ticker = get_ticker()
+    if markets is None:
+        markets = get_markets()
+    name_map = {m["symbol"]: (m.get("name") or m["symbol"]) for m in markets}
+    valid = {m["symbol"] for m in markets}
+    items = [(s, r) for s, r in ticker.items() if s in valid and s not in STABLE_SYMBOLS]
+    items.sort(key=lambda kv: -kv[1]["value_24h"])
+    universe = [s for s, _ in items[:SURGE3M_UNIVERSE]]
+
+    candles_map = {}
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        futs = {ex.submit(fetch_candles, s, "day", SURGE3M_FETCH_DAYS): s for s in universe}
+        for fut in as_completed(futs):
+            sym = futs[fut]
+            try:
+                candles_map[sym] = fut.result()
+            except Exception:
+                pass
+
+    cases = []
+    coins_scanned = 0
+    for sym in universe:
+        raw = candles_map.get(sym)
+        if not raw:
+            continue
+        daily = drop_partial(raw, "day")
+        if len(daily) < PATTERN_3M_DAYS + 5:
+            continue
+        coins_scanned += 1
+        inds = compute_indicators(daily)
+        for sc in detect_daily_surges(daily):
+            i = sc["base_idx"]
+            win_start = i - PATTERN_3M_DAYS + 1
+            if win_start < 0:
+                continue
+            win = window_features(daily, inds, win_start, i + 1, 60)
+            ptype = classify_3m_case(win)
+            surge_date = daily[i + 1]["t"][:10]
+            peak_date = daily[sc["peak_idx"]]["t"][:10]
+            cases.append(
+                {
+                    "key": f"{sym}-{surge_date}",
+                    "ref_symbol": sym,
+                    "ref_name": name_map.get(sym, sym),
+                    "surge_date": surge_date,
+                    "surge_date_label": _fmt_day(surge_date),
+                    "surge_month": int(surge_date[5:7]),
+                    "surge_peak_date": peak_date,
+                    "surge_peak_label": _fmt_day(peak_date),
+                    "surge_pct": round(sc["gain"] * 100.0, 1),
+                    "surge_days": sc["days"],
+                    "pattern_type": ptype,
+                    "window_label": f"{_fmt_day(daily[win_start]['t'])} ~ {_fmt_day(daily[i]['t'])}",
+                    "traits": traits_3m(win),
+                    "series": win["price_series"],
+                    "vol_series": win["vol_series"],
+                    "features": win,
+                }
+            )
+    cases.sort(key=lambda c: (-c["surge_pct"], c["surge_date"]))
+    if len(cases) > SURGE3M_MAX_CASES:
+        cases = cases[:SURGE3M_MAX_CASES]
+    by_type = {}
+    for c in cases:
+        by_type[c["pattern_type"]] = by_type.get(c["pattern_type"], 0) + 1
+    leaders = select_leaders_3m(cases, 8)
+    lib = {
+        "generated_at": time.time(),
+        "generated_label": datetime.fromtimestamp(time.time(), KST).strftime("%m/%d %H:%M"),
+        "universe": len(universe),
+        "coins_scanned": coins_scanned,
+        "cases_total": len(cases),
+        "by_type": by_type,
+        "cases": cases,
+        "leaders": [public_leader_3m(c, i + 1) for i, c in enumerate(leaders)],
+    }
+    cache3m_set(LIB3M_KEY, lib)
+    return lib
+
+
+def get_pattern_library_3m(ticker=None, markets=None, force=False):
+    if not force:
+        lib, _ = cache3m_get(LIB3M_KEY, LIB3M_TTL)
+        if lib and "cases" in lib:
+            return lib
+    try:
+        return build_library_3m(ticker, markets)
+    except Exception:
+        return get_stale_library_3m()
+
+
+def get_stale_library_3m():
+    old, _ = cache3m_get(LIB3M_KEY)
+    if old and "cases" in old:
+        return old
+    return lib3m_empty()
+
+
+def match_3m_for_window(cur_win, sym, name, lib):
+    cases = (lib or {}).get("cases") or []
+    if cur_win is None or not cases:
+        return None
+    best = None
+    for c in cases:
+        if c["ref_symbol"] == sym:
+            continue
+        m = match_pattern_daily(cur_win, c["features"])
+        if best is None or m["similarity"] > best[0]["similarity"]:
+            best = (m, c)
+    if best is None:
+        for c in cases:
+            m = match_pattern_daily(cur_win, c["features"])
+            if best is None or m["similarity"] > best[0]["similarity"]:
+                best = (m, c)
+    if not best:
+        return None
+    m, c = best
+    sigs = common_signals_3m(cur_win, c["features"], name, c["ref_name"], c["pattern_type"])
+    return pattern_3m_payload(m, c, cur_win, sigs)
+
+
+def public_leaders_3m(lib):
+    return (lib or {}).get("leaders") or []
+
+
+def leaders_3m_meta(lib):
+    lib = lib or {}
+    return {
+        "generated_label": lib.get("generated_label"),
+        "universe": lib.get("universe", 0),
+        "coins_scanned": lib.get("coins_scanned", 0),
+        "cases_total": lib.get("cases_total", 0),
+        "by_type": lib.get("by_type") or {},
+        "window_days": SURGE3M_WINDOW_DAYS,
+        "min_surge_pct": round(SURGE3M_MIN_GAIN * 100),
+        "max_surge_days": SURGE3M_MAX_FWD,
+    }
+
+
+# ---------------------------------------------------------------- helpers
+
+def won_short(v):
+    if v is None:
+        return "-"
+    v = float(v)
+    if v >= 1e12:
+        return f"{v / 1e12:.1f}조"
+    if v >= 1e8:
+        x = v / 1e8
+        return f"{x:,.0f}억" if x >= 100 else f"{x:.1f}억"
+    if v >= 1e4:
+        return f"{v / 1e4:,.0f}만"
+    return f"{v:,.0f}"
+
+
+def price_round(p):
+    if p is None:
+        return None
+    if p <= 0:
+        return p
+    digits = max(0, min(8, 4 - int(math.floor(math.log10(p)))))
+    return round(p, digits)
+
+
+def rnd(v, digits=2):
+    if v is None:
+        return None
+    return round(v, digits)
+
+
+# ---------------------------------------------------------------- recommendations
+
+STABLE_SYMBOLS = {"USDT", "USDC", "DAI", "TUSD", "BUSD", "FDUSD", "USDE", "PYUSD", "USDS", "USD1"}
+
+
+def _won_price(p):
+    if p is None:
+        return "-"
+    p = float(p)
+    if p >= 1000:
+        s = f"{p:,.0f}"
+    elif p >= 100:
+        s = f"{p:,.2f}"
+    elif p >= 1:
+        s = f"{p:,.3f}"
+    elif p >= 0.01:
+        s = f"{p:,.4f}"
+    else:
+        s = f"{p:,.8f}"
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s + "원"
+
+
+def _rec_metrics(det, t):
+    """Pick-score inputs for one analyzed coin. Higher = better pre-surge setup."""
+    ind = det["indicators"]
+    hourly = det.get("_hourly") or []
+    closes = [c["c"] for c in hourly]
+    price = t["price"]
+    chg24 = t["change_24h"]
+    rsi = ind.get("rsi")
+    rsi_delta = ind.get("rsi_delta") or 0.0
+    bb = ind.get("bb_percent")
+    volx = ind.get("recent_vol_mult")
+    volx = float(volx) if volx is not None else 0.0
+    vm = ind.get("vol_mult")
+    vm = float(vm) if vm is not None else 0.0
+    e5, e20, e60 = ind.get("ema5"), ind.get("ema20"), ind.get("ema60")
+    ema_align = bool(e5 and e20 and e60 and e5 > e20 > e60)
+    gain3 = (price / closes[-4] - 1.0) if len(closes) >= 4 and closes[-4] > 0 else 0.0
+    gain6 = (price / closes[-7] - 1.0) if len(closes) >= 7 and closes[-7] > 0 else 0.0
+    prior = closes[-25:-1] if len(closes) >= 25 else closes[:-1]
+    prior_high = max(prior) if prior else price
+    near_high = price >= prior_high * 0.98
+    pm = det.get("pattern_match")
+    sim = pm["similarity"] if pm else None
+    p3 = det.get("pattern_3m")
+    sim3 = p3["similarity"] if p3 else None
+    total = det["scores"]["total"]
+    is_leader = bool(det.get("is_leader"))
+
+    # ---- 과열 감점: RSI 극단 과열, 단기 폭등 직후, 이격 과대, 급등 기준 종목
+    over = 0.0
+    if rsi is not None:
+        if rsi >= 78:
+            over += 26.0 + min(10.0, rsi - 78.0)
+        elif rsi >= 72:
+            over += 10.0 + (rsi - 72.0) * 1.5
+        elif rsi >= 68:
+            over += 4.0
+    if chg24 >= 35:
+        over += 22.0
+    elif chg24 >= 25:
+        over += 12.0
+    elif chg24 >= 18:
+        over += 5.0
+    if gain6 >= 0.20:
+        over += 16.0
+    elif gain6 >= 0.12:
+        over += 8.0
+    if gain3 >= 0.15:
+        over += 10.0
+    elif gain3 >= 0.09:
+        over += 4.0
+    if e20:
+        ext = price / e20 - 1.0
+        if ext >= 0.25:
+            over += 12.0
+        elif ext >= 0.15:
+            over += 5.0
+    if bb is not None:
+        if bb >= 1.15:
+            over += 10.0
+        elif bb >= 1.0:
+            over += 4.0
+    if is_leader:
+        over += 28.0
+    if volx >= 9.0:
+        over += 4.0
+
+    # ---- 가점: 종합 점수 + 유사패턴(60분봉 · 3개월 일봉) + 거래량 유입 + 추세/모멘텀 셋업
+    pick = 0.45 * total
+    if sim is not None:
+        pick += 18.0 * clamp((sim - 35.0) / 50.0, 0.0, 1.0)
+    if sim3 is not None:
+        pick += 16.0 * clamp((sim3 - 35.0) / 50.0, 0.0, 1.0)
+    if volx >= 5.0:
+        pick += 7.0
+    elif volx >= 3.0:
+        pick += 6.0
+    elif volx >= 1.8:
+        pick += 4.0
+    elif volx >= 1.2:
+        pick += 2.0
+    if ema_align:
+        pick += 4.0
+    elif e5 and e20 and e5 > e20:
+        pick += 2.0
+    elif ind.get("ema_cross_soon"):
+        pick += 3.0
+    if rsi is not None:
+        if 45 <= rsi < 65:
+            pick += 4.0
+        elif 40 <= rsi < 70:
+            pick += 2.5
+        elif rsi < 40:
+            pick += 3.0 if rsi_delta > 0 else 0.5
+    if ind.get("macd_state") in ("golden", "cross_up"):
+        pick += 3.0
+    elif ind.get("hist_rising"):
+        pick += 2.0
+    if bb is not None and 0.8 <= bb <= 1.1:
+        pick += 3.0
+    if near_high and bb is not None and bb >= 0.6:
+        pick += 2.0
+    if rsi is not None and rsi < 40 and rsi_delta > 0 and bb is not None and bb <= 0.35:
+        pick += 5.0
+    if det["value_24h"] < 5e8:
+        pick -= 5.0
+    pick = round(clamp(pick - over, 0.0, 100.0), 1)
+
+    # ---- 추천 유형 분류용 점수
+    cat_breakout = 0.0
+    if bb is not None:
+        if 0.72 <= bb <= 1.06:
+            cat_breakout += 55.0 + (bb - 0.72) * 60.0
+        elif 0.6 <= bb < 0.72:
+            cat_breakout += 35.0
+        elif bb > 1.06:
+            cat_breakout += 30.0
+    if near_high:
+        cat_breakout += 14.0
+    cat_breakout += min(14.0, volx * 2.0)
+    if ema_align:
+        cat_breakout += 8.0
+    cat_breakout = clamp(cat_breakout, 0.0, 99.0)
+
+    if sim is not None and sim3 is not None:
+        cat_pattern = 0.45 * sim + 0.55 * sim3
+    elif sim is not None:
+        cat_pattern = float(sim)
+    elif sim3 is not None:
+        cat_pattern = float(sim3)
+    else:
+        cat_pattern = 0.0
+
+    cat_bottom = 10.0
+    if rsi is not None and rsi < 45:
+        cat_bottom += (45.0 - rsi) * 1.2
+        if rsi_delta > 0:
+            cat_bottom += 22.0
+    if bb is not None and bb < 0.3:
+        cat_bottom += (0.3 - bb) * 80.0
+    if ind.get("macd_hist") is not None and ind["macd_hist"] < 0 and ind.get("hist_rising"):
+        cat_bottom += 10.0
+    if chg24 <= -5:
+        cat_bottom += 8.0
+    cat_bottom = clamp(cat_bottom, 0.0, 95.0)
+
+    return {
+        "pick": pick,
+        "over": round(over, 1),
+        "total": total,
+        "rsi": rsi,
+        "rsi_delta": rsi_delta,
+        "bb": bb,
+        "volx": volx,
+        "vm": vm,
+        "chg24": chg24,
+        "gain3": gain3,
+        "gain6": gain6,
+        "sim": sim,
+        "leader_name": pm.get("leader_name") if pm else None,
+        "sim3": sim3,
+        "ref3_name": p3.get("ref_name") if p3 else None,
+        "ref3_symbol": p3.get("ref_symbol") if p3 else None,
+        "ref3_month": p3.get("surge_month") if p3 else None,
+        "ref3_pct": p3.get("surge_pct") if p3 else None,
+        "ref3_date": p3.get("surge_date") if p3 else None,
+        "ref3_type": p3.get("pattern_type") if p3 else None,
+        "near_high": near_high,
+        "ema_align": ema_align,
+        "e5": e5,
+        "e20": e20,
+        "e60": e60,
+        "macd_state": ind.get("macd_state"),
+        "hist_rising": bool(ind.get("hist_rising")),
+        "is_leader": is_leader,
+        "cat_breakout": round(cat_breakout, 1),
+        "cat_pattern": round(cat_pattern, 1),
+        "cat_bottom": round(cat_bottom, 1),
+    }
+
+
+def _rec_badge(m, rank):
+    rsi, chg = m["rsi"], m["chg24"]
+    cats = {
+        "돌파 유망": m["cat_breakout"],
+        "패턴 유사": m["cat_pattern"],
+        "바닥 반등": m["cat_bottom"],
+    }
+    top_cat = max(cats.items(), key=lambda kv: kv[1])[0]
+    if rank == 1 and m["over"] < 12 and chg < 25 and (rsi is None or rsi < 72):
+        return "강력 추천"
+    if m["pick"] >= 72 and m["over"] < 8 and chg < 22 and (rsi is None or rsi < 70):
+        return "강력 추천"
+    if top_cat == "패턴 유사" and (m["cat_pattern"] or 0) >= 55:
+        return "패턴 유사"
+    if top_cat == "바닥 반등" and m["cat_bottom"] >= 55:
+        return "바닥 반등"
+    if top_cat == "돌파 유망" and m["cat_breakout"] >= 55:
+        return "돌파 유망"
+    if (m["cat_pattern"] or 0) >= 55:
+        return "패턴 유사"
+    if m["pick"] >= 60:
+        return "강력 추천"
+    return "돌파 유망"
+
+
+def _rec_factors(det, m):
+    """Ordered candidate reason lines (short)."""
+    factors = []
+    if m["volx"] >= 1.3:
+        factors.append(f"최근 3시간 거래대금이 직전 20시간 평균의 {m['volx']:.1f}배 — 거래량 유입")
+    elif m["vm"] >= 1.5:
+        factors.append(f"직전 60분 거래대금이 20시간 평균의 {m['vm']:.1f}배")
+    if m["sim"] is not None and m["sim"] >= 45:
+        factors.append(f"{m['leader_name']} 급등 직전 패턴과 {m['sim']}% 유사")
+    if m.get("sim3") is not None and m["sim3"] >= 45:
+        factors.append(
+            f"3개월 전 {m['ref3_name']}({m['ref3_month']}월 +{m['ref3_pct']:.0f}% 급등) 직전 패턴과 {m['sim3']}% 유사 — {m['ref3_type']}"
+        )
+    bb, rsi = m["bb"], m["rsi"]
+    if bb is not None:
+        if bb >= 1.0:
+            factors.append(f"볼린저밴드 상단 돌파 (밴드 내 {bb * 100:.0f}%)")
+        elif bb >= 0.8:
+            factors.append(f"볼린저밴드 상단 돌파 임박 (밴드 내 {bb * 100:.0f}%)")
+        elif bb <= 0.2:
+            factors.append(f"볼린저밴드 하단권 (밴드 내 {bb * 100:.0f}%) — 반등 자리")
+    if m["ema_align"]:
+        factors.append("EMA 5·20·60 정배열 — 단기·중기 추세 상승")
+    elif m["e5"] and m["e20"] and m["e5"] > m["e20"]:
+        factors.append("EMA 5선이 20선 위 — 단기 상승 추세")
+    if m["macd_state"] in ("golden", "cross_up"):
+        factors.append("MACD 골든크로스 — 상승 모멘텀")
+    if rsi is not None:
+        if rsi < 40 and m["rsi_delta"] > 0:
+            factors.append(f"RSI {rsi:.1f} 과매도 구간에서 반등 시작")
+        elif 40 <= rsi < 65:
+            factors.append(f"RSI {rsi:.1f} — 아직 과열 전, 상승 여력 구간")
+        elif rsi < 72:
+            factors.append(f"RSI {rsi:.1f} — 강세지만 과열(78) 이전 구간")
+    if m["near_high"]:
+        factors.append("24시간 고가 부근 — 돌파 시도 구간")
+    if not factors:
+        factors.append(det.get("summary") or "종합 점수 기반 후보")
+    return factors
+
+
+def _rec_headline(det, m):
+    parts = []
+    if m["volx"] >= 1.3:
+        parts.append(f"거래량 {m['volx']:.1f}배 유입")
+    elif m["vm"] >= 1.5:
+        parts.append(f"60분 거래대금 {m['vm']:.1f}배")
+    sim_lines = []
+    if m["sim"] is not None and m["sim"] >= 45:
+        sim_lines.append((m["sim"], f"{m['leader_name']} 급등 직전과 {m['sim']}% 유사"))
+    if m.get("sim3") is not None and m["sim3"] >= 45:
+        sim_lines.append((m["sim3"], f"3개월 전 {m['ref3_name']} {m['ref3_month']}월 +{m['ref3_pct']:.0f}% 급등 전과 {m['sim3']}% 유사"))
+    sim_lines.sort(key=lambda x: -x[0])
+    for _, txt in sim_lines:
+        if len(parts) < 2:
+            parts.append(txt)
+    if len(parts) < 2:
+        bb, rsi = m["bb"], m["rsi"]
+        extra = []
+        if bb is not None and bb >= 1.0:
+            extra.append("볼린저 상단 돌파")
+        elif bb is not None and bb >= 0.85:
+            extra.append("볼린저 상단 돌파 임박")
+        if rsi is not None and rsi < 40 and m["rsi_delta"] > 0:
+            extra.append(f"RSI {rsi:.0f} 과매도 반등")
+        if m["macd_state"] in ("golden", "cross_up"):
+            extra.append("MACD 골든크로스")
+        if m["ema_align"]:
+            extra.append("EMA 정배열")
+        if m["near_high"]:
+            extra.append("24시간 고가 돌파 임박")
+        if rsi is not None and 40 <= rsi < 65:
+            extra.append(f"RSI {rsi:.0f} 상승 여력")
+        for e in extra:
+            if len(parts) >= 2:
+                break
+            if e not in parts:
+                parts.append(e)
+    if not parts:
+        parts.append(det.get("summary") or f"종합 점수 {m['total']}점")
+    return " + ".join(parts[:2])
+
+
+def _rec_levels(det, t):
+    """Reference support/target lines from recent 60m/daily lows-highs and Bollinger bands."""
+    ind = det["indicators"]
+    hourly = det.get("_hourly") or []
+    daily = det.get("_daily") or []
+    price = t["price"]
+    seg24 = hourly[-24:]
+    seg48 = hourly[-48:]
+    low24 = min((c["l"] for c in seg24), default=None)
+    low48 = min((c["l"] for c in seg48), default=None)
+    high48 = max((c["h"] for c in seg48), default=None)
+    d7 = daily[-7:]
+    low7d = min((c["l"] for c in d7), default=None) if d7 else None
+    high7d = max((c["h"] for c in d7), default=None) if d7 else None
+
+    supports = []
+    if ind.get("bb_mid") and ind["bb_mid"] < price:
+        supports.append((ind["bb_mid"], "볼린저 중단"))
+    if ind.get("ema20") and ind["ema20"] < price:
+        supports.append((ind["ema20"], "EMA 20"))
+    if low24 and low24 < price:
+        supports.append((low24, "최근 24시간 저점"))
+    if low7d and low7d < price:
+        supports.append((low7d, "최근 7일 저점"))
+    if low48 and low48 < price:
+        supports.append((low48, "최근 48시간 저점"))
+    if ind.get("bb_lower") and ind["bb_lower"] < price:
+        supports.append((ind["bb_lower"], "볼린저 하단"))
+    near = [(v, b) for v, b in supports if v <= price * 0.995]
+    if near:
+        sup, sup_b = max(near, key=lambda x: x[0])
+    elif supports:
+        sup, sup_b = max(supports, key=lambda x: x[0])
+    else:
+        sup, sup_b = price * 0.97, "변동성 기준 추정"
+
+    targets = []
+    if ind.get("bb_upper") and ind["bb_upper"] > price:
+        targets.append((ind["bb_upper"], "볼린저 상단"))
+    h24 = t.get("high_24h")
+    if h24 and h24 > price:
+        targets.append((h24, "24시간 고가"))
+    if high48 and high48 > price:
+        targets.append((high48, "최근 48시간 고점"))
+    if high7d and high7d > price:
+        targets.append((high7d, "최근 7일 고점"))
+    reach = [(v, b) for v, b in targets if v >= price * 1.02]
+    if reach:
+        tgt, tgt_b = min(reach, key=lambda x: x[0])
+    elif targets:
+        tgt, tgt_b = max(targets, key=lambda x: x[0])
+    else:
+        bwid = ind.get("bb_width") or 0.06
+        tgt, tgt_b = price * (1.0 + max(0.04, min(0.15, bwid / 2.0))), "변동성 기준 추정"
+
+    sup_r = price_round(sup)
+    tgt_r = price_round(tgt)
+    if sup_r is not None and sup_r >= t["price"]:
+        sup_r = price_round(t["price"] * 0.97)
+    if tgt_r is not None and tgt_r <= t["price"]:
+        tgt_r = price_round(t["price"] * 1.05)
+    upside = round((tgt_r / t["price"] - 1.0) * 100.0, 1) if tgt_r and t["price"] else None
+    downside = round((sup_r / t["price"] - 1.0) * 100.0, 1) if sup_r and t["price"] else None
+    return {
+        "support_price": sup_r,
+        "support_basis": sup_b,
+        "support_pct": downside,
+        "target_price": tgt_r,
+        "target_basis": tgt_b,
+        "target_pct": upside,
+    }
+
+
+def _rec_risk(det, t, m, levels):
+    parts = []
+    rsi, chg = m["rsi"], m["chg24"]
+    if rsi is not None and rsi >= 70:
+        parts.append(f"RSI {rsi:.0f}로 과열권 — 추격 매수 시 조정 위험")
+    elif rsi is not None and rsi >= 65:
+        parts.append(f"RSI {rsi:.0f}로 과열권(70)에 근접")
+    if chg >= 20:
+        parts.append(f"24h +{chg:.1f}% 급등분 차익실현 매물 주의")
+    elif chg >= 12:
+        parts.append(f"24h +{chg:.1f}% 상승 후 단기 되돌림 가능")
+    if det["value_24h"] < 10e8:
+        parts.append(f"24h 거래대금 {won_short(det['value_24h'])}원으로 유동성이 얇음")
+    if m["e60"] and t["price"] < m["e60"]:
+        parts.append("EMA 60선 아래로 중기 추세는 약세")
+    bw_pct = det["indicators"].get("bb_width_pctile")
+    if bw_pct is not None and bw_pct >= 0.85:
+        parts.append("볼린저 밴드 확장으로 변동성이 큼")
+    if det["indicators"].get("macd_hist") is not None and det["indicators"]["macd_hist"] < 0 and not m["hist_rising"]:
+        parts.append("MACD 히스토그램 음수로 모멘텀 약함")
+    if not parts:
+        parts.append("급등 신호가 꺾이면 빠르게 식을 수 있음")
+    if levels.get("support_price") is not None:
+        parts.append(f"참고 지지선 {_won_price(levels['support_price'])} 이탈 시 손절 고려")
+    return " · ".join(parts[:3])
+
+
+def build_recommendations(analyzed, ticker):
+    """Rank candidates into TOP 3 surge-expected picks, excluding already-hot/overheated coins."""
+    rows = []
+    pick_map = {}
+    for det in analyzed:
+        sym = det["symbol"]
+        t = ticker.get(sym)
+        if not t:
+            continue
+        m = _rec_metrics(det, t)
+        levels = _rec_levels(det, t)
+        factors = _rec_factors(det, m)
+        badge = _rec_badge(m, 0)
+        rows.append(
+            {
+                "det": det,
+                "t": t,
+                "m": m,
+                "levels": levels,
+                "factors": factors,
+                "badge": badge,
+                "eligible": sym not in STABLE_SYMBOLS and not m["is_leader"],
+            }
+        )
+        pick_map[sym] = {
+            "pick_score": m["pick"],
+            "pick_badge": badge,
+            "recommend_rank": None,
+        }
+
+    pool = [r for r in rows if r["eligible"]]
+    if len(pool) < 3:
+        pool = [r for r in rows if r["m"]["pick"] > 0]
+    pool.sort(key=lambda r: -r["m"]["pick"])
+    top = pool[:3]
+    recs = []
+    for i, r in enumerate(top):
+        det, t, m, levels = r["det"], r["t"], r["m"], r["levels"]
+        rank = i + 1
+        badge = _rec_badge(m, rank)
+        pick_map[det["symbol"]]["recommend_rank"] = rank
+        pick_map[det["symbol"]]["pick_badge"] = badge
+        recs.append(
+            {
+                "rank": rank,
+                "symbol": det["symbol"],
+                "name": det["name"],
+                "english_name": det["english_name"],
+                "badge": badge,
+                "pick_score": m["pick"],
+                "price": det["price"],
+                "change_24h": det["change_24h"],
+                "value_short": won_short(det["value_24h"]),
+                "rsi": m["rsi"],
+                "headline": _rec_headline(det, m),
+                "similarity": m["sim"],
+                "pattern_leader_name": m["leader_name"],
+                "pattern_label": (
+                    f"{m['leader_name']} 급등 직전과 {m['sim']}% 유사" if (m["sim"] is not None and m["leader_name"]) else None
+                ),
+                "similarity_3m": m.get("sim3"),
+                "pattern_3m_ref": (
+                    {
+                        "ref_symbol": m["ref3_symbol"],
+                        "ref_name": m["ref3_name"],
+                        "surge_date": m["ref3_date"],
+                        "surge_month": m["ref3_month"],
+                        "surge_pct": m["ref3_pct"],
+                        "pattern_type": m["ref3_type"],
+                    }
+                    if m.get("sim3") is not None
+                    else None
+                ),
+                "pattern_3m_label": (
+                    f"3개월 급등[{m['ref3_name']} {m['ref3_month']}월 +{m['ref3_pct']:.0f}%] {m['sim3']}% 유사"
+                    if (m.get("sim3") is not None and m.get("ref3_name"))
+                    else None
+                ),
+                "support_price": levels["support_price"],
+                "support_basis": levels["support_basis"],
+                "support_pct": levels["support_pct"],
+                "target_price": levels["target_price"],
+                "target_basis": levels["target_basis"],
+                "target_pct": levels["target_pct"],
+                "risk_note": _rec_risk(det, t, m, levels),
+                "basis": r["factors"][:4],
+                "cautions": [
+                    "지지·목표 가격대는 최근 60분봉·일봉 저점/고점과 볼린저밴드에서 뽑은 참고 수치이며 투자 권유가 아닙니다.",
+                ],
+            }
+        )
+    return recs, pick_map
+
+
+# ---------------------------------------------------------------- scan
+
+def build_market_summary(ticker, fng, markets):
+    names = {m["symbol"]: m["name"] for m in markets}
+    up = down = flat = 0
+    for sym, row in ticker.items():
+        ch = row["change_24h"]
+        if ch > 0:
+            up += 1
+        elif ch < 0:
+            down += 1
+        else:
+            flat += 1
+    total = up + down + flat
+    ranked = sorted(ticker.items(), key=lambda kv: -kv[1]["value_24h"])
+    value_rank = {sym: i + 1 for i, (sym, _) in enumerate(ranked)}
+
+    def coin_card(sym):
+        row = ticker.get(sym)
+        if not row:
+            return None
+        return {
+            "symbol": sym,
+            "name": names.get(sym, sym),
+            "price": price_round(row["price"]),
+            "change_24h": round(row["change_24h"], 2),
+            "value_24h": row["value_24h"],
+        }
+
+    return {
+        "fng": fng,
+        "btc": coin_card("BTC"),
+        "eth": coin_card("ETH"),
+        "up_count": up,
+        "down_count": down,
+        "flat_count": flat,
+        "total_markets": total,
+        "up_ratio": round(up / total, 3) if total else 0,
+        "down_ratio": round(down / total, 3) if total else 0,
+    }, value_rank, names
+
+
+def select_candidates(ticker, markets):
+    valid = {m["symbol"] for m in markets}
+    items = [(s, r) for s, r in ticker.items() if s in valid]
+    by_value = sorted(items, key=lambda kv: -kv[1]["value_24h"])
+    by_gain = sorted(
+        [(s, r) for s, r in items if r["value_24h"] >= MIN_GAINER_VALUE],
+        key=lambda kv: -kv[1]["change_24h"],
+    )
+    sel = []
+    for s, _ in by_value[:TOP_VALUE_N]:
+        if s not in sel:
+            sel.append(s)
+    for s, _ in by_gain[:TOP_GAINER_N]:
+        if s not in sel and len(sel) < CANDIDATE_LIMIT:
+            sel.append(s)
+    for s, _ in by_value:
+        if len(sel) >= CANDIDATE_LIMIT:
+            break
+        if s not in sel:
+            sel.append(s)
+    return sel
+
+
+def analyze_symbol(sym, t, name, english_name, fng, value_rank):
+    """Full analysis from raw candles (not cached). Returns a detail dict."""
+    hourly_all = fetch_candles(sym, "60")
+    daily_all = fetch_candles(sym, "day")
+    cache_set_many([(f"c_{sym}_60", hourly_all), (f"c_{sym}_day", daily_all)])
+    return analyze_with_candles(sym, t, name, english_name, fng, value_rank, hourly_all, daily_all)
+
+
+def analyze_with_candles(sym, t, name, english_name, fng, value_rank, hourly_all, daily_all):
+    hourly = drop_partial(hourly_all, "60")
+    daily = drop_partial(daily_all, "day")
+    inds = compute_indicators(hourly)
+    ind = build_indicator_summary(inds, t["price"], hourly)
+    scores = score_coin(t, ind, fng, value_rank)
+
+    # 7-day return from completed daily candles + current price
+    gain_7d = None
+    if len(daily) >= 7:
+        base = daily[-7]["c"]
+        if base > 0:
+            gain_7d = (t["price"] / base - 1) * 100
+
+    # surge detection on hourly bars (recent 18h peak)
+    surge = detect_surge(hourly, lookback=18)
+    cur_win = None
+    if len(hourly) >= PATTERN_LEN:
+        cur_win = window_features(hourly, inds, len(hourly) - PATTERN_LEN, len(hourly))
+
+    # daily indicators + latest 14-day window for the 3-month surge pattern comparison
+    inds_d = compute_indicators(daily)
+    cur_d_win = None
+    if len(daily) >= PATTERN_3M_DAYS + 1:
+        cur_d_win = window_features(daily, inds_d, len(daily) - PATTERN_3M_DAYS, len(daily), 60)
+
+    score_items = score_details(t, ind, fng, value_rank)
+    for it in score_items:
+        it["score"] = scores[it["key"]]
+
+    detail = {
+        "symbol": sym,
+        "market": f"KRW-{sym}",
+        "name": name,
+        "english_name": english_name,
+        "price": price_round(t["price"]),
+        "change_24h": round(t["change_24h"], 2),
+        "value_24h": t["value_24h"],
+        "volume_24h": t["volume_24h"],
+        "value_rank": value_rank,
+        "high_24h": price_round(t.get("high_24h")),
+        "low_24h": price_round(t.get("low_24h")),
+        "scores": scores,
+        "score_items": score_items,
+        "gain_7d": round(gain_7d, 1) if gain_7d is not None else None,
+        "summary": build_summary(ind),
+        "reasons": build_reasons(t, ind, fng, value_rank),
+        "risks": build_risks(t, ind, fng),
+        "indicators": {
+            "rsi": rnd(ind["rsi"], 1),
+            "rsi_prev": rnd(ind["rsi_prev"], 1),
+            "rsi_delta": rnd(ind["rsi_delta"], 1),
+            "rsi_state": ind["rsi_state"],
+            "macd": rnd_sig(ind["macd_line"], t["price"]),
+            "macd_signal": rnd_sig(ind["macd_signal"], t["price"]),
+            "macd_hist": rnd_sig(ind["macd_hist"], t["price"]),
+            "macd_state": ind["macd_state"],
+            "hist_rising": ind["hist_rising"],
+            "ema5": rnd_sig(ind["ema5"], t["price"]),
+            "ema20": rnd_sig(ind["ema20"], t["price"]),
+            "ema60": rnd_sig(ind["ema60"], t["price"]),
+            "bb_upper": rnd_sig(ind["bb_upper"], t["price"]),
+            "bb_mid": rnd_sig(ind["bb_mid"], t["price"]),
+            "bb_lower": rnd_sig(ind["bb_lower"], t["price"]),
+            "bb_percent": rnd(ind["bb_percent"], 3),
+            "bb_width": rnd(ind["bb_width"], 4),
+            "bb_width_pctile": rnd(ind["bb_width_pctile"], 2),
+            "vol_mult": rnd(ind["vol_mult"], 2),
+            "recent_vol_mult": rnd(ind["recent_vol_mult"], 2),
+            "ema_cross_soon": ind["ema_cross_soon"],
+        },
+        "_hourly": hourly,
+        "_daily": daily,
+        "_inds": inds,
+        "_inds_d": inds_d,
+        "_cur_win": cur_win,
+        "_cur_d_win": cur_d_win,
+        "_surge": surge,
+    }
+    return detail
+
+
+def rnd_sig(v, price):
+    if v is None:
+        return None
+    if price >= 1000:
+        return round(v, 1)
+    if price >= 1:
+        return round(v, 4)
+    return round(v, 6)
+
+
+def chart_series(hourly, daily, inds_h, inds_d):
+    def pack(candles, inds, limit):
+        start = max(0, len(candles) - limit)
+        rows = []
+        for i in range(start, len(candles)):
+            c = candles[i]
+            rows.append(
+                {
+                    "t": c["t"][5:16].replace("T", " "),
+                    "o": c["o"],
+                    "h": c["h"],
+                    "l": c["l"],
+                    "c": c["c"],
+                    "v": c["a"],
+                    "bbu": rnd(inds["bb_upper"][i], 6),
+                    "bbm": rnd(inds["bb_mid"][i], 6),
+                    "bbl": rnd(inds["bb_lower"][i], 6),
+                    "e5": rnd(inds["ema5"][i], 6),
+                    "e20": rnd(inds["ema20"][i], 6),
+                    "rsi": rnd(inds["rsi"][i], 1),
+                    "macd": rnd(inds["macd"][i], 6),
+                    "sig": rnd(inds["macd_signal"][i], 6),
+                    "hist": rnd(inds["macd_hist"][i], 6),
+                }
+            )
+        return rows
+
+    return pack(hourly, inds_h, CHART_HOURS), pack(daily, inds_d, CHART_DAYS)
+
+
+def build_scan():
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        ft = ex.submit(fetch_ticker)
+        ff = ex.submit(get_fng)
+        fm = ex.submit(get_markets)
+        ticker = ft.result()
+        fng = ff.result()
+        markets = fm.result()
+
+    market_summary, value_rank, names = build_market_summary(ticker, fng, markets)
+    mk_map = {m["symbol"]: m for m in markets}
+    sel = select_candidates(ticker, markets)
+
+    # 3-month surge library: cached 6h; on a miss it is built alongside the candle fetch
+    lib3m_pool = ThreadPoolExecutor(max_workers=1)
+    lib3m_fut = lib3m_pool.submit(get_pattern_library_3m, ticker, markets)
+
+    # parallel candle fetch for candidates
+    candle_data = {}
+
+    def fetch_both(sym):
+        h = fetch_candles(sym, "60")
+        d = fetch_candles(sym, "day")
+        return h, d
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(fetch_both, s): s for s in sel}
+        for fut in as_completed(futs):
+            sym = futs[fut]
+            try:
+                candle_data[sym] = fut.result()
+            except Exception:
+                candle_data[sym] = (None, None)
+
+    try:
+        lib3m = lib3m_fut.result(timeout=7)
+    except Exception:
+        lib3m = get_stale_library_3m()
+    lib3m_pool.shutdown(wait=False)
+
+    cache_pairs = []
+    analyzed = []
+    for sym in sel:
+        t = ticker.get(sym)
+        h, d = candle_data.get(sym, (None, None))
+        if not t or not h or not d:
+            continue
+        cache_pairs.append((f"c_{sym}_60", h))
+        cache_pairs.append((f"c_{sym}_day", d))
+        m = mk_map.get(sym, {})
+        try:
+            det = analyze_with_candles(sym, t, m.get("name") or sym, m.get("english_name") or "", fng, value_rank.get(sym, 999), h, d)
+        except Exception:
+            continue
+        analyzed.append(det)
+    if cache_pairs:
+        cache_set_many(cache_pairs)
+
+    # ---- surge leaders: top 24h gainer, top 7d gainer, next 24h gainer
+    eligible = []
+    for det in analyzed:
+        t = ticker[det["symbol"]]
+        if t["value_24h"] < LEADER_MIN_VALUE:
+            continue
+        surge_24 = det["_surge"]
+        surge_7 = detect_surge(det["_hourly"], lookback=len(det["_hourly"]))
+        if surge_24 and surge_24["gain"] >= 0.08:
+            eligible.append((det, surge_24, det["gain_7d"]))
+        elif surge_7 and surge_7["gain"] >= 0.25 and (det["gain_7d"] or 0) >= 20:
+            eligible.append((det, surge_7, det["gain_7d"]))
+
+    leaders = []
+    chosen = set()
+
+    def add_leader(det, kind, surge):
+        if det["symbol"] in chosen:
+            return
+        chosen.add(det["symbol"])
+        leaders.append(
+            leader_pattern(
+                det["_hourly"],
+                det["_inds"],
+                surge,
+                det["symbol"],
+                det["name"],
+                ticker[det["symbol"]],
+                det["gain_7d"],
+                kind,
+            )
+        )
+
+    by24 = sorted(eligible, key=lambda x: -ticker[x[0]["symbol"]]["change_24h"])
+    # 1) top 24h gainer
+    if by24:
+        add_leader(by24[0][0], "24h", by24[0][1])
+    # 2) top 7d gainer (if a different coin)
+    by7 = sorted(
+        [x for x in eligible if x[0]["gain_7d"] is not None],
+        key=lambda x: -x[0]["gain_7d"],
+    )
+    if by7 and by7[0][0]["symbol"] not in chosen:
+        det7 = by7[0][0]
+        add_leader(det7, "7d", detect_surge(det7["_hourly"], lookback=len(det7["_hourly"])) or by7[0][1])
+    # 3) fill up to three leaders with the next biggest 24h gainers
+    for det, surge, g7 in by24:
+        if len(leaders) >= 3:
+            break
+        add_leader(det, "24h", surge)
+    # relax: if fewer than 2 leaders, add next gainers that were excluded by threshold
+    if len(leaders) < 2:
+        for det, surge, g7 in by24[1:5]:
+            add_leader(det, "24h", surge)
+            if len(leaders) >= 2:
+                break
+
+    # leader features for on-demand /api/coin/<sym> matching
+    cache_set(
+        "leader_feats_v1",
+        [
+            {
+                "symbol": lp["symbol"],
+                "name": lp["name"],
+                "label": lp["label"],
+                "gain_24h": lp["gain_24h"],
+                "gain_7d": lp["gain_7d"],
+                "surge_peak_time": lp["surge_peak_time"],
+                "window_label": lp["window_label"],
+                "series": lp["series"],
+                "vol_series": lp["vol_series"],
+                "features": lp["features"],
+            }
+            for lp in leaders
+        ],
+    )
+
+    # ---- pattern matching for each candidate
+    now_ts = time.time()
+    candidates = []
+    detail_cache_pairs = []
+    leader_syms = {lp["symbol"] for lp in leaders}
+    for det in analyzed:
+        sym = det["symbol"]
+        cur_win = det["_cur_win"]
+        pm = None
+        if cur_win is not None and leaders and sym not in leader_syms:
+            best = None
+            for lp in leaders:
+                if lp["symbol"] == sym:
+                    continue
+                m = match_pattern(cur_win, lp["features"])
+                if best is None or m["similarity"] > best[0]["similarity"]:
+                    best = (m, lp)
+            if best:
+                m, lp = best
+                sigs = common_signals(cur_win, lp["features"], det["name"], lp["name"])
+                pm = {
+                    "leader_symbol": lp["symbol"],
+                    "leader_name": lp["name"],
+                    "leader_gain_24h": lp["gain_24h"],
+                    "leader_gain_7d": lp["gain_7d"],
+                    "leader_label": lp["label"],
+                    "leader_surge_time": fmt_time(lp["surge_peak_time"]),
+                    "leader_window": lp["window_label"],
+                    "similarity": m["similarity"],
+                    "correlation": m["correlation"],
+                    "vol_correlation": m["vol_correlation"],
+                    "indicator_similarity": m["indicator_similarity"],
+                    "label": f"최근 급등한 {lp['name']}의 급등 직전과 {m['similarity']}% 유사",
+                    "signals": sigs,
+                    "current_series": cur_win["price_series"],
+                    "leader_series": lp["series"],
+                }
+        det["pattern_match"] = pm
+        det["is_leader"] = sym in leader_syms
+        p3 = None
+        cur_d_win = det.get("_cur_d_win")
+        if cur_d_win is not None:
+            p3 = match_3m_for_window(cur_d_win, sym, det["name"], lib3m)
+        det["pattern_3m"] = p3
+
+        # public candidate row for /api/load
+        sc = det["scores"]
+        candidates.append(
+            {
+                "symbol": sym,
+                "name": det["name"],
+                "english_name": det["english_name"],
+                "price": det["price"],
+                "change_24h": det["change_24h"],
+                "value_24h": det["value_24h"],
+                "value_short": won_short(det["value_24h"]),
+                "value_rank": det["value_rank"],
+                "scores": sc,
+                "gain_7d": det["gain_7d"],
+                "rsi": det["indicators"]["rsi"],
+                "vol_mult": det["indicators"]["vol_mult"],
+                "recent_vol_mult": det["indicators"]["recent_vol_mult"],
+                "bb_percent": det["indicators"]["bb_percent"],
+                "macd_state": det["indicators"]["macd_state"],
+                "summary": det["summary"],
+                "is_leader": sym in leader_syms,
+                "pattern_match": pm,
+                "pattern_3m": p3,
+            }
+        )
+        # cache the full detail so /api/coin/<sym> answers quickly within TTL
+        detail_payload = finalize_detail(det, leaders)
+        detail_cache_pairs.append((f"d_{sym}", detail_payload))
+
+    candidates.sort(key=lambda c: -c["scores"]["total"])
+    for i, c in enumerate(candidates):
+        c["rank"] = i + 1
+
+    # ---- surge-expected recommendation TOP 3 (smart-money setup, overheat penalized)
+    recommendations, pick_map = build_recommendations(analyzed, ticker)
+    for c in candidates:
+        pk = pick_map.get(c["symbol"]) or {}
+        c["pick_score"] = pk.get("pick_score")
+        c["pick_badge"] = pk.get("pick_badge")
+        c["recommend_rank"] = pk.get("recommend_rank")
+
+    public_leaders = []
+    for lp in leaders:
+        public_leaders.append(
+            {
+                "symbol": lp["symbol"],
+                "name": lp["name"],
+                "kind": lp["kind"],
+                "label": lp["label"],
+                "gain_24h": lp["gain_24h"],
+                "gain_7d": lp["gain_7d"],
+                "price": lp["price"],
+                "surge_pct": lp["surge_pct"],
+                "surge_start_time": fmt_time(lp["surge_start_time"]),
+                "surge_peak_time": fmt_time(lp["surge_peak_time"]),
+                "window_label": lp["window_label"],
+                "traits": lp["traits"],
+                "series": lp["series"],
+            }
+        )
+
+    payload = {
+        "updated_at": now_ts,
+        "updated_label": datetime.fromtimestamp(now_ts, KST).strftime("%m/%d %H:%M"),
+        "cache_ttl": SCAN_TTL,
+        "stale": False,
+        "market": market_summary,
+        "recommendations": recommendations,
+        "leaders": public_leaders,
+        "leaders_3m": public_leaders_3m(lib3m),
+        "leaders_3m_meta": leaders_3m_meta(lib3m),
+        "candidates": candidates,
+        "counts": {
+            "candidates": len(candidates),
+            "leaders": len(public_leaders),
+            "leaders_3m": len(public_leaders_3m(lib3m)),
+            "recommendations": len(recommendations),
+        },
+    }
+    cache_set("scan_v1", payload)
+    if detail_cache_pairs:
+        cache_set_many(detail_cache_pairs)
+    return payload
+
+
+def finalize_detail(det, leaders=None):
+    """Strip internal keys and add chart arrays + pattern match."""
+    hourly = det["_hourly"]
+    daily = det["_daily"]
+    inds_h = det["_inds"]
+    inds_d = det.get("_inds_d") or compute_indicators(daily)
+    hourly_chart, daily_chart = chart_series(hourly, daily, inds_h, inds_d)
+    sc = det["scores"]
+    items = det.get("score_items") or []
+
+    pm = det.get("pattern_match")
+    if pm is not None and det.get("_cur_win") is not None:
+        pm = dict(pm)
+        pm["current_vol_series"] = det["_cur_win"]["vol_series"]
+    return {
+        "symbol": det["symbol"],
+        "market": det["market"],
+        "name": det["name"],
+        "english_name": det["english_name"],
+        "price": det["price"],
+        "change_24h": det["change_24h"],
+        "value_24h": det["value_24h"],
+        "value_short": won_short(det["value_24h"]),
+        "volume_24h": det["volume_24h"],
+        "value_rank": det["value_rank"],
+        "high_24h": det["high_24h"],
+        "low_24h": det["low_24h"],
+        "gain_7d": det["gain_7d"],
+        "scores": sc,
+        "score_items": items,
+        "summary": det["summary"],
+        "reasons": det["reasons"],
+        "risks": det["risks"],
+        "indicators": det["indicators"],
+        "hourly": hourly_chart,
+        "daily": daily_chart,
+        "pattern_match": pm,
+        "pattern_3m": det.get("pattern_3m"),
+        "is_leader": bool(det.get("is_leader")),
+        "updating": False,
+    }
+
+
+def get_scan(force=False):
+    if not force:
+        cached, _ = cache_get("scan_v1", SCAN_TTL)
+        if cached and "recommendations" in cached and "leaders_3m" in cached:
+            return cached
+    try:
+        return build_scan()
+    except Exception as exc:
+        old, _ = cache_get("scan_v1")
+        if old:
+            old = dict(old)
+            old["stale"] = True
+            return old
+        return {
+            "updated_at": time.time(),
+            "updated_label": datetime.fromtimestamp(time.time(), KST).strftime("%m/%d %H:%M"),
+            "cache_ttl": SCAN_TTL,
+            "stale": True,
+            "error": f"빗썸 시세를 불러오지 못했습니다: {exc}",
+            "market": {
+                "fng": {"value": None, "label": ""},
+                "btc": None,
+                "eth": None,
+                "up_count": 0,
+                "down_count": 0,
+                "flat_count": 0,
+                "total_markets": 0,
+                "up_ratio": 0,
+                "down_ratio": 0,
+            },
+            "recommendations": [],
+            "leaders": [],
+            "leaders_3m": [],
+            "leaders_3m_meta": leaders_3m_meta(None),
+            "candidates": [],
+            "counts": {"candidates": 0, "leaders": 0, "leaders_3m": 0, "recommendations": 0},
+        }
+
+
+# ---------------------------------------------------------------- routes
+
+@app.get("/api/load")
+def api_load():
+    return jsonify(get_scan(force=False))
+
+
+@app.get("/api/scan")
+def api_scan():
+    refresh = request.args.get("refresh", "0") not in ("0", "", "false", "False")
+    return jsonify(get_scan(force=refresh))
+
+
+@app.get("/api/coin/<symbol>")
+def api_coin(symbol):
+    sym = (symbol or "").upper().replace("KRW-", "").strip()
+    if not sym or not sym.isalnum():
+        return jsonify({"error": "잘못된 심볼입니다."}), 400
+
+    cached, _ = cache_get(f"d_{sym}", CANDLE_TTL)
+    if cached and "pattern_3m" in cached:
+        return jsonify(cached)
+
+    scan = get_scan(force=False)
+    mk = get_markets()
+    mk_map = {m["symbol"]: m for m in mk}
+    if sym not in mk_map:
+        return jsonify({"error": f"KRW 마켓에 {sym} 코인이 없습니다."}), 404
+
+    try:
+        ticker = get_ticker()
+    except Exception:
+        ticker = {}
+    t = ticker.get(sym)
+    if not t:
+        # ticker cache may be older than the newly listed market; refresh once
+        try:
+            t = fetch_ticker().get(sym)
+            ticker = ticker or {}
+        except Exception:
+            t = None
+    if not t:
+        return jsonify({"error": f"{sym} 시세를 불러오지 못했습니다."}), 502
+
+    ranked = sorted(ticker.items(), key=lambda kv: -kv[1]["value_24h"])
+    value_rank = {s: i + 1 for i, (s, _) in enumerate(ranked)}
+    fng = scan.get("market", {}).get("fng") or {"value": None, "label": ""}
+    m = mk_map[sym]
+    try:
+        det = analyze_symbol(sym, t, m["name"] or sym, m["english_name"] or "", fng, value_rank.get(sym, 999))
+    except Exception as exc:
+        return jsonify({"error": f"{sym} 캔들 데이터를 불러오지 못했습니다: {exc}"}), 502
+
+    # pattern match against the leaders stored in the scan
+    pm = None
+    cur_win = det["_cur_win"]
+    leader_syms = {lp["symbol"] for lp in (scan.get("leaders") or [])}
+    det["is_leader"] = sym in leader_syms
+    if cur_win is not None and sym not in leader_syms:
+        best = None
+        leader_feats, _ = cache_get("leader_feats_v1", SCAN_TTL)
+        if leader_feats:
+            for lf in leader_feats:
+                if lf["symbol"] == sym:
+                    continue
+                mres = match_pattern(cur_win, lf["features"])
+                if best is None or mres["similarity"] > best[0]["similarity"]:
+                    best = (mres, lf)
+        if best:
+            mres, lf = best
+            sigs = common_signals(cur_win, lf["features"], det["name"], lf["name"])
+            pm = {
+                "leader_symbol": lf["symbol"],
+                "leader_name": lf["name"],
+                "leader_gain_24h": lf["gain_24h"],
+                "leader_gain_7d": lf["gain_7d"],
+                "leader_label": lf["label"],
+                "leader_surge_time": fmt_time(lf["surge_peak_time"]),
+                "leader_window": lf["window_label"],
+                "similarity": mres["similarity"],
+                "correlation": mres["correlation"],
+                "vol_correlation": mres["vol_correlation"],
+                "indicator_similarity": mres["indicator_similarity"],
+                "label": f"최근 급등한 {lf['name']}의 급등 직전과 {mres['similarity']}% 유사",
+                "signals": sigs,
+                "current_series": cur_win["price_series"],
+                "leader_series": lf["series"],
+                "current_vol_series": cur_win["vol_series"],
+                "leader_vol_series": lf.get("vol_series"),
+            }
+    det["pattern_match"] = pm
+    try:
+        lib3m = get_pattern_library_3m(ticker, mk)
+        det["pattern_3m"] = match_3m_for_window(det.get("_cur_d_win"), sym, det["name"], lib3m)
+    except Exception:
+        det["pattern_3m"] = None
+    payload = finalize_detail(det)
+    cache_set(f"d_{sym}", payload)
+    return jsonify(payload)
+
+
+@app.get("/api/search")
+def api_search():
+    q = (request.args.get("q") or "").strip().lower()
+    mk = get_markets()
+    try:
+        ticker = get_ticker()
+    except Exception:
+        ticker = {}
+
+    def price_info(sym):
+        row = ticker.get(sym)
+        if not row:
+            return None
+        return {
+            "price": price_round(row["price"]),
+            "change_24h": round(row["change_24h"], 2),
+            "value_24h": row["value_24h"],
+            "value_short": won_short(row["value_24h"]),
+        }
+
+    results = []
+    if not q:
+        ranked = sorted(
+            [(s, r) for s, r in ticker.items() if any(m["symbol"] == s for m in mk)],
+            key=lambda kv: -kv[1]["value_24h"],
+        )
+        for s, _ in ranked[:15]:
+            m = next(x for x in mk if x["symbol"] == s)
+            info = price_info(s)
+            results.append({"symbol": s, "name": m["name"], "english_name": m["english_name"], **info})
+    else:
+        # symbol prefix matches first, then name contains
+        scored = []
+        for m in mk:
+            sym = m["symbol"].lower()
+            name = (m["name"] or "").lower()
+            eng = (m["english_name"] or "").lower()
+            if sym.startswith(q):
+                scored.append((0, m))
+            elif q in sym or q in name or q in eng:
+                scored.append((1, m))
+        scored.sort(key=lambda x: (x[0], -(ticker.get(x[1]["symbol"], {}).get("value_24h", 0))))
+        for _, m in scored[:20]:
+            info = price_info(m["symbol"])
+            results.append({"symbol": m["symbol"], "name": m["name"], "english_name": m["english_name"], **(info or {})})
+    return jsonify({"q": q, "count": len(results), "results": results})
+
+
+# ---------------------------------------------------------------- PWA shell
+
+@app.get("/")
+def home():
+    return send_from_directory(BASE_DIR, "index.html", mimetype="text/html")
+
+
+@app.get("/index.html")
+def index_html():
+    return send_from_directory(BASE_DIR, "index.html", mimetype="text/html")
+
+
+@app.get("/manifest.json")
+def manifest():
+    resp = send_from_directory(BASE_DIR, "manifest.json", mimetype="application/manifest+json")
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+@app.get("/sw.js")
+def sw():
+    resp = send_from_directory(BASE_DIR, "sw.js", mimetype="application/javascript")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["Service-Worker-Allowed"] = "/"
+    return resp
+
+
+@app.get("/icon-192.png")
+def icon_192():
+    return send_from_directory(BASE_DIR, "icon-192.png", mimetype="image/png")
+
+
+@app.get("/icon-512.png")
+def icon_512():
+    return send_from_directory(BASE_DIR, "icon-512.png", mimetype="image/png")
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))

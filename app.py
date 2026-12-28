@@ -163,8 +163,13 @@ def cache3m_set(key, value):
 
 # ---------------------------------------------------------------- upstream data
 
+# 연결을 재사용해 빗썸 호출의 TLS 핸드셰이크 시간을 줄인다.
+_SESSION = requests.Session()
+_SESSION.headers.update(HEADERS)
+
+
 def fetch_json(url, timeout=8):
-    r = requests.get(url, headers=HEADERS, timeout=timeout)
+    r = _SESSION.get(url, timeout=timeout)
     r.raise_for_status()
     return r.json()
 

@@ -184,9 +184,15 @@ def fetch_ticker():
             price = float(d.get("closing_price") or 0)
             if price <= 0:
                 continue
+            # 등락률 기준: 전일 종가 대비. 전일 종가가 없을 때만 24시간 변동률로 대체한다.
+            prev_closing_price = float(d.get("prev_closing_price") or 0)
+            if prev_closing_price > 0:
+                change_pct = round((price - prev_closing_price) / prev_closing_price * 100, 2)
+            else:
+                change_pct = float(d.get("fluctate_rate_24H") or 0)
             data[sym] = {
                 "price": price,
-                "change_24h": float(d.get("fluctate_rate_24H") or 0),
+                "change_24h": change_pct,
                 "value_24h": float(d.get("acc_trade_value_24H") or 0),
                 "volume_24h": float(d.get("units_traded_24H") or 0),
                 "high_24h": float(d.get("max_price") or 0),
@@ -196,18 +202,18 @@ def fetch_ticker():
             continue
     if not data:
         raise ValueError("empty ticker")
-    cache_set("ticker", data)
+    cache_set("ticker_v2", data)
     return data
 
 
 def get_ticker():
-    data, _ = cache_get("ticker", TICKER_TTL)
+    data, _ = cache_get("ticker_v2", TICKER_TTL)
     if data:
         return data
     try:
         return fetch_ticker()
     except Exception:
-        old, _ = cache_get("ticker")
+        old, _ = cache_get("ticker_v2")
         if old:
             return old
         raise
@@ -220,14 +226,14 @@ PRICE_MICRO_TTL = 3  # 실시간 시세는 최대 3초까지만 캐시해서 빗
 
 def get_live_ticker():
     """Return (ticker, fetched_at) at most PRICE_MICRO_TTL seconds old, fetching Bithumb alone."""
-    data, ts = cache_get("ticker", PRICE_MICRO_TTL)
+    data, ts = cache_get("ticker_v2", PRICE_MICRO_TTL)
     if data:
         return data, ts
     try:
         data = fetch_ticker()
         return data, time.time()
     except Exception:
-        old, old_ts = cache_get("ticker")
+        old, old_ts = cache_get("ticker_v2")
         if old:
             return old, old_ts
         raise
@@ -819,7 +825,7 @@ def score_details(t, ind, fng, value_rank):
     r3 = ind["recent_vol_mult"] or 0
     vol_detail = f"24h 거래대금 {won_short(t['value_24h'])}원 · 최근 3시간 거래대금 {r3:.1f}배"
     interest_detail = (
-        f"거래대금 {value_rank}위 · 24h {t['change_24h']:+.2f}%"
+        f"거래대금 {value_rank}위 · 전일대비 {t['change_24h']:+.2f}%"
         + (f" · 공포탐욕 {fng['value']}" if fng.get("value") is not None else "")
     )
     e5, e20, e60 = ind["ema5"], ind["ema20"], ind["ema60"]
@@ -908,11 +914,11 @@ def build_risks(t, ind, fng):
     risks = []
     ch = t["change_24h"]
     if ch >= 30:
-        risks.append(f"24시간 {ch:+.1f}% 급등 — 차익 실현 매물이 나올 수 있음")
+        risks.append(f"전일대비 {ch:+.1f}% 급등 — 차익 실현 매물이 나올 수 있음")
     elif ch >= 15:
-        risks.append(f"24시간 {ch:+.1f}% 상승 — 단기 과열 가능성")
+        risks.append(f"전일대비 {ch:+.1f}% 상승 — 단기 과열 가능성")
     elif ch <= -10:
-        risks.append(f"24시간 {ch:+.1f}% 하락 — 하락 추세 지속 위험")
+        risks.append(f"전일대비 {ch:+.1f}% 하락 — 하락 추세 지속 위험")
     r = ind["rsi"]
     if r is not None and r >= 70:
         risks.append(f"RSI {r:.1f}로 과매수 구간 — 조정 가능성")
@@ -1259,11 +1265,11 @@ def leader_pattern(hourly, inds, surge, sym, name, t, gain_7d, kind):
         "vol_series": win["vol_series"],
         "features": win,
         "label": (
-            f"최근 24시간 +{t['change_24h']:.1f}% 급등"
+            f"전일대비 +{t['change_24h']:.1f}% 급등"
             if kind == "24h"
             else f"최근 7일 +{gain_7d:.1f}% 급등"
             if gain_7d is not None
-            else f"최근 24시간 +{t['change_24h']:.1f}% 급등"
+            else f"전일대비 +{t['change_24h']:.1f}% 급등"
         ),
     }
 
@@ -2166,9 +2172,9 @@ def _rec_risk(det, t, m, levels):
     elif rsi is not None and rsi >= 65:
         parts.append(f"RSI {rsi:.0f}로 과열권(70)에 근접")
     if chg >= 20:
-        parts.append(f"24h +{chg:.1f}% 급등분 차익실현 매물 주의")
+        parts.append(f"전일대비 +{chg:.1f}% 급등분 차익실현 매물 주의")
     elif chg >= 12:
-        parts.append(f"24h +{chg:.1f}% 상승 후 단기 되돌림 가능")
+        parts.append(f"전일대비 +{chg:.1f}% 상승 후 단기 되돌림 가능")
     if det["value_24h"] < 10e8:
         parts.append(f"24h 거래대금 {won_short(det['value_24h'])}원으로 유동성이 얇음")
     if m["e60"] and t["price"] < m["e60"]:
@@ -2591,7 +2597,7 @@ def build_scan():
 
     # leader features for on-demand /api/coin/<sym> matching
     cache_set(
-        "leader_feats_v1",
+        "leader_feats_v2",
         [
             {
                 "symbol": lp["symbol"],
@@ -2681,7 +2687,7 @@ def build_scan():
         )
         # cache the full detail so /api/coin/<sym> answers quickly within TTL
         detail_payload = finalize_detail(det, leaders)
-        detail_cache_pairs.append((f"d_{sym}", detail_payload))
+        detail_cache_pairs.append((f"d_v2_{sym}", detail_payload))
 
     candidates.sort(key=lambda c: -c["scores"]["total"])
     for i, c in enumerate(candidates):
@@ -2733,7 +2739,7 @@ def build_scan():
             "recommendations": len(recommendations),
         },
     }
-    cache_set("scan_v1", payload)
+    cache_set("scan_v2", payload)
     if detail_cache_pairs:
         cache_set_many(detail_cache_pairs)
     return payload
@@ -2784,13 +2790,13 @@ def finalize_detail(det, leaders=None):
 
 def get_scan(force=False):
     if not force:
-        cached, _ = cache_get("scan_v1", SCAN_TTL)
+        cached, _ = cache_get("scan_v2", SCAN_TTL)
         if cached and "recommendations" in cached and "leaders_3m" in cached:
             return cached
     try:
         return build_scan()
     except Exception as exc:
-        old, _ = cache_get("scan_v1")
+        old, _ = cache_get("scan_v2")
         if old:
             old = dict(old)
             old["stale"] = True
@@ -2874,7 +2880,7 @@ def api_coin(symbol):
     if not sym or not sym.isalnum():
         return jsonify({"error": "잘못된 심볼입니다."}), 400
 
-    cached, _ = cache_get(f"d_{sym}", CANDLE_TTL)
+    cached, _ = cache_get(f"d_v2_{sym}", CANDLE_TTL)
     if cached and "pattern_3m" in cached:
         try:
             live_ticker, _ = get_live_ticker()
@@ -2920,7 +2926,7 @@ def api_coin(symbol):
     det["is_leader"] = sym in leader_syms
     if cur_win is not None and sym not in leader_syms:
         best = None
-        leader_feats, _ = cache_get("leader_feats_v1", SCAN_TTL)
+        leader_feats, _ = cache_get("leader_feats_v2", SCAN_TTL)
         if leader_feats:
             for lf in leader_feats:
                 if lf["symbol"] == sym:
@@ -2962,7 +2968,7 @@ def api_coin(symbol):
         payload = apply_ticker_overlay(payload, live_ticker)
     except Exception:
         pass
-    cache_set(f"d_{sym}", payload)
+    cache_set(f"d_v2_{sym}", payload)
     return jsonify(payload)
 
 

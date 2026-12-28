@@ -1004,7 +1004,7 @@
       '<div class="rec-top"><span class="rec-rank">' + r.rank + '</span>' + recBadgeHtml(r) +
         '<span class="rec-pick"><b>' + Number(r.pick_score).toFixed(1) + '</b>점</span></div>' +
       '<div class="rec-name-row"><span class="rec-name">' + esc(r.name) + ' <span class="coin-sym">' + esc(r.symbol) + '</span></span></div>' +
-      '<div class="rec-price-row"><span class="rec-price">' + fmtPrice(r.price) + '</span><span class="change ' + chgCls(r.change_24h) + '">' + fmtChg(r.change_24h) + ' (24h)</span></div>' +
+      '<div class="rec-price-row"><span class="rec-price">' + fmtPrice(r.price) + '</span><span class="change ' + chgCls(r.change_24h) + '">' + fmtChg(r.change_24h) + ' (전일대비)</span></div>' +
       '<p class="rec-headline">' + esc(r.headline) + '</p>' +
       recSimHtml(r) +
       recSim3Html(r) +
@@ -1498,7 +1498,7 @@
     html += '<div class="sheet-head"><div>' +
       '<h2 class="sheet-title">' + esc(d.name) + ' <span class="coin-sym">' + esc(d.symbol) + "</span></h2>" +
       '<div class="sheet-price-row"><span class="sheet-price">' + fmtPrice(d.price) + '</span>' +
-      '<span class="sheet-chg ' + chgCls(d.change_24h) + '">' + fmtChg(d.change_24h) + " (24h)</span>" +
+      '<span class="sheet-chg ' + chgCls(d.change_24h) + '">' + fmtChg(d.change_24h) + " (전일대비)</span>" +
       (d.gain_7d != null ? '<span class="chart-cap">7일 ' + fmtSigned(d.gain_7d, 1) + "%</span>" : "") + "</div>" +
       "</div>" +
       '<div class="sheet-tools">' +
@@ -1777,7 +1777,7 @@
     if (priceEl) priceEl.textContent = fmtPrice(d.price);
     var chgEl = body.querySelector(".sheet-chg");
     if (chgEl) {
-      chgEl.textContent = fmtChg(d.change_24h) + " (24h)";
+      chgEl.textContent = fmtChg(d.change_24h) + " (전일대비)";
       chgEl.className = "sheet-chg " + chgCls(d.change_24h);
     }
     var meta = body.querySelector(".score-meta");

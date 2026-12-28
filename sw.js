@@ -1,5 +1,5 @@
 // 코인 급등 레이더 PWA 서비스워커
-const VERSION = 'coin-radar-v2';
+const VERSION = 'coin-radar-v3';
 const CACHE = VERSION;
 const SHELL = ['/', '/manifest.json', '/icon-192.png', '/icon-512.png'];
 

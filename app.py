@@ -62,6 +62,22 @@ SIDEWAYS_CHG_MAX = 3.5     # 전일대비 |등락률| ≤ 3.5%
 SIDEWAYS_RANGE_MAX = 8.0   # 24h 고가·저가 박스 변동폭 ≤ 8.0%
 SIDEWAYS_BAR_N = 20        # 60분봉 최근 20봉 변동폭
 SIDEWAYS_PICK_N = 10       # /api/load sideways_picks 최대 개수
+# ---- 바닥 이평수렴(일봉 7·14·30일선) 추천 기준 ----
+MA_BASE_MIN_DAYS = 30        # 일봉 최소 30개(30일선 계산에 필요)
+MA_BASE_LOOKBACK = 90        # 바닥 위치·고점 대비 낙폭을 계산할 최근 일봉 수
+MA_BASE_BOTTOM_STRONG = 35.0 # 저점~고점 중 35% 이하 = 강바닥
+MA_BASE_BOTTOM_PREF = 45.0   # 45% 이하 = 바닥권 선호(바닥 점수 최고 구간 25% 이하)
+MA_BASE_BOTTOM_MAX = 55.0    # 55% 초과 = 바닥권 아님(제외)
+MA_BASE_CHG_MIN = -5.0       # 전일대비 -5% 미만 = 급락 제외
+MA_BASE_CHG_MAX = 6.0        # 전일대비 +6% 초과 = 급등 제외(안정권 -5%~+6%)
+MA_BASE_CHG_EXCLUDE = 8.0    # 전일대비 +8% 초과 = 명시적 제외
+MA_BASE_SPREAD_STRONG = 5.5  # 7·14·30일선 간격 5.5% 이하 = 강수렴(겹침)
+MA_BASE_SPREAD_MAX = 8.0     # 8% 이하 = 수렴
+MA_BASE_RANGE_MAX = 20.0     # 최근 14일 고가·저가 변동폭 20% 이하 = 횡보
+MA_BASE_MIN_VALUE = 3e8      # 24h 거래대금 3억 원 이상
+MA_BASE_PICK_N = 10          # /api/load ma_base_picks 최대 개수
+MA_BASE_SERIES_N = 35        # 상세 차트용 일봉 종가·MA7/14/30 시계열 길이
+MA_BASE_META_VERSION = "ma-base-v1"
 HOUR_BARS = 120
 DAY_BARS = 110
 PATTERN_LEN = 24
@@ -315,10 +331,18 @@ def apply_ticker_overlay(payload, ticker):
     def patch(item):
         if not isinstance(item, dict):
             return item
-        t = ticker.get(item.get("symbol"))
+        sym_key = item.get("symbol") or item.get("s")
+        t = ticker.get(sym_key) if sym_key else None
         if not t:
             return item
         r = dict(item)
+        if "s" in r and "p" in r:
+            # ma_base_picks 컴팩트 행(s/p/ch/val)
+            r["p"] = price_round(t["price"])
+            r["ch"] = round(t["change_24h"], 2)
+            if "val" in r:
+                r["val"] = won_short(t["value_24h"])
+            return r
         r["price"] = price_round(t["price"])
         r["change_24h"] = round(t["change_24h"], 2)
         if "value_24h" in r:
@@ -337,7 +361,7 @@ def apply_ticker_overlay(payload, ticker):
             r["box_high"] = price_round(t["high_24h"])
         return r
 
-    for key in ("candidates", "recommendations", "watch_recommendations", "leaders", "sideways_picks"):
+    for key in ("candidates", "recommendations", "watch_recommendations", "leaders", "sideways_picks", "ma_base_picks"):
         if isinstance(out.get(key), list):
             out[key] = [patch(x) for x in out[key]]
     if "symbol" in out and "price" in out:
@@ -1837,9 +1861,9 @@ PRE_VOLX_BURST = 8.0      # 8배 초과는 이미 분출로 낮게 평가
 PRE_TOP_N = 3
 PRE_WATCH_N = 2
 
-SCAN_KEY = "scan_v4"
-DETAIL_KEY_PREFIX = "d_v4_"
-LEADER_FEATS_KEY = "leader_feats_v4"
+SCAN_KEY = "scan_v5"
+DETAIL_KEY_PREFIX = "d_v5_"
+LEADER_FEATS_KEY = "leader_feats_v5"
 
 
 def _legacy_pick_score(det, t):
@@ -2141,6 +2165,12 @@ def _rec_metrics(det, t):
     if sw_on:
         sw_bonus = 6.0 * clamp(((sw.get("sideways_score") or 0.0) - 40.0) / 45.0, 0.0, 1.0)
 
+    # ---- 8) 바닥 이평수렴(7·14·30일선) 보너스 0~6점 — 바닥권에서 이평선이 겹치거나 돌파 직전인 종목 가점
+    mb = det.get("ma_base") or {}
+    mb_bonus = 0.0
+    if mb.get("is_ma_base"):
+        mb_bonus = 6.0 * clamp(((mb.get("ma_base_score") or 0.0) - 40.0) / 45.0, 0.0, 1.0)
+
     comp = {
         "squeeze": round(sq, 1),
         "volume": round(vq, 1),
@@ -2149,9 +2179,10 @@ def _rec_metrics(det, t):
         "pattern": round(pt, 1),
         "liquidity": round(liq, 1),
         "sideways": round(sw_bonus, 1),
+        "ma_base": round(mb_bonus, 1),
         "over": round(over, 1),
     }
-    pre = round(clamp(sq + vq + tr + pq + pt + liq - over + sw_bonus, 0.0, 100.0), 1)
+    pre = round(clamp(sq + vq + tr + pq + pt + liq - over + sw_bonus + mb_bonus, 0.0, 100.0), 1)
 
     # 차선 후보(엄격 조건에 하나 정도 못 미친 종목) 허용 범위
     near_ok = (
@@ -2704,6 +2735,255 @@ def _sideways_metrics(det, t):
     }
 
 
+def _ma_base_metrics(daily, t, det=None):
+    """일봉 기준 바닥권 횡보 + 7·14·30일 단순이동평균(SMA) 겹침·돌파 직전 판정과 0~100 점수.
+
+    - 바닥 위치: 최근 90일 일봉 고가·저가(현재가 포함) 대비 현재가 위치 0~100%
+      (≤35% 강바닥, ≤45% 바닥권 선호, >55% 제외), 고점 대비 낙폭 drawdown_pct
+    - 횡보: 최근 14일 일봉 고가·저가 변동폭(range_14d_pct)과 전일대비 등락률 안정권(-5%~+6%)
+    - 이평: 완료된 일봉 종가 기준 SMA7·14·30과 전일 값(기울기)
+    - ma_state: 겹침 수렴 / 14·30일선 돌파 직전 / 14일선 돌파 · 30일선 직전 / 수렴 접근
+    - 점수: 바닥 위치(30) + 이평 겹침·돌파 직전(35) + 횡보 안정성(20) + 유동성·조용한 유입(15)
+    """
+    det = det or {}
+    daily = daily or []
+    sym = det.get("symbol") or ""
+    empty = {
+        "is_ma_base": False,
+        "ma_base_score": 0.0,
+        "ma_state": None,
+        "bottom_pos_pct": None,
+        "drawdown_pct": None,
+        "bottom_zone": None,
+        "range_14d_pct": None,
+        "ma_spread_pct": None,
+        "gap_7_14_pct": None,
+        "gap_7_30_pct": None,
+        "ma7": None,
+        "ma14": None,
+        "ma30": None,
+        "ma7_prev": None,
+        "ma14_prev": None,
+        "ma30_prev": None,
+        "ma7_rising": None,
+        "ma14_rising": None,
+        "ma30_rising": None,
+        "high_90d": None,
+        "low_90d": None,
+        "value_ratio": None,
+        "days": len(daily),
+        "exclude_reasons": ["일봉 30개 미만"] if daily else [],
+        "components": {},
+        "tags": [],
+        "series": [],
+    }
+    if len(daily) < MA_BASE_MIN_DAYS or not t:
+        return empty
+    try:
+        price = float(t["price"])
+        chg = float(t.get("change_24h") or 0.0)
+        value = float(t.get("value_24h") or det.get("value_24h") or 0.0)
+    except (TypeError, ValueError, KeyError):
+        return empty
+    if price <= 0:
+        return empty
+    is_leader = bool(det.get("is_leader"))
+    closes = [c["c"] for c in daily]
+
+    # 1) 바닥 위치·고점 대비 낙폭 (최근 90일 일봉 + 현재가)
+    seg = daily[-MA_BASE_LOOKBACK:]
+    hi = max(max(c["h"] for c in seg), price)
+    lo = min(min(c["l"] for c in seg), price)
+    bottom_pos = clamp((price - lo) / (hi - lo) * 100.0, 0.0, 100.0) if hi > lo else 50.0
+    drawdown = (price / hi - 1.0) * 100.0 if hi > 0 else 0.0
+    if bottom_pos <= MA_BASE_BOTTOM_STRONG:
+        bottom_zone = "강바닥"
+    elif bottom_pos <= MA_BASE_BOTTOM_PREF:
+        bottom_zone = "바닥권"
+    elif bottom_pos <= MA_BASE_BOTTOM_MAX:
+        bottom_zone = "중하단"
+    else:
+        bottom_zone = "상단"
+
+    # 2) 7·14·30일 단순이동평균 (완료된 일봉 종가 기준)과 전일 값
+    ma7 = sum(closes[-7:]) / 7.0
+    ma14 = sum(closes[-14:]) / 14.0
+    ma30 = sum(closes[-30:]) / 30.0
+    ma7_prev = sum(closes[-8:-1]) / 7.0
+    ma14_prev = sum(closes[-15:-1]) / 14.0
+    ma30_prev = sum(closes[-31:-1]) / 30.0
+    ma7_rising = ma7 > ma7_prev
+    ma14_rising = ma14 > ma14_prev
+    ma30_rising = ma30 > ma30_prev
+    spread = (max(ma7, ma14, ma30) - min(ma7, ma14, ma30)) / price * 100.0
+    gap14 = (ma7 - ma14) / ma14 * 100.0 if ma14 > 0 else 0.0
+    gap30 = (ma7 - ma30) / ma30 * 100.0 if ma30 > 0 else 0.0
+
+    # 3) 최근 14일 일봉 횡보폭 (현재가 포함)
+    seg14 = daily[-14:]
+    hi14 = max(max(c["h"] for c in seg14), price)
+    lo14 = min(min(c["l"] for c in seg14), price)
+    range14 = (hi14 - lo14) / lo14 * 100.0 if lo14 > 0 else 0.0
+
+    # 4) 최근 3일 거래대금 ÷ 직전 20일 평균 (조용한 유입)
+    recent_amt = sum(c.get("a") or 0 for c in daily[-3:]) / 3.0
+    base_slice = daily[-23:-3] if len(daily) >= 23 else daily[:-3]
+    base_amt = (sum(c.get("a") or 0 for c in base_slice) / len(base_slice)) if base_slice else 0.0
+    value_ratio = (recent_amt / base_amt) if base_amt > 0 else 1.0
+
+    # 5) 7·14·30일선 겹침/돌파 직전 판정
+    below = (ma7 < ma14) or (ma7 < ma30)
+    ma_state = None
+    if spread <= MA_BASE_SPREAD_STRONG and not below:
+        ma_state = "겹침 수렴"
+    elif ma7 >= ma14 and -3.5 <= gap30 <= 0.8 and spread <= MA_BASE_SPREAD_MAX:
+        ma_state = "14일선 돌파 · 30일선 직전"
+    elif below and ma7_rising and -4.5 <= gap14 <= 0.8 and -4.5 <= gap30 <= 0.8:
+        ma_state = "14·30일선 돌파 직전"
+    elif spread <= MA_BASE_SPREAD_STRONG:
+        ma_state = "겹침 수렴"
+    elif spread <= MA_BASE_SPREAD_MAX:
+        ma_state = "수렴 접근"
+
+    # 6) 제외 조건
+    exclude = []
+    if sym in STABLE_SYMBOLS:
+        exclude.append("스테이블코인")
+    if is_leader:
+        exclude.append("최근 급등 리더")
+    if chg > MA_BASE_CHG_EXCLUDE:
+        exclude.append(f"전일대비 {chg:+.1f}% 이미 급등")
+    if chg > MA_BASE_CHG_MAX or chg < MA_BASE_CHG_MIN:
+        exclude.append(f"전일대비 {chg:+.1f}% 안정권(-5%~+6%) 벗어남")
+    if bottom_pos > MA_BASE_BOTTOM_MAX:
+        exclude.append(f"바닥 위치 {bottom_pos:.0f}% (55% 초과)")
+    if range14 > MA_BASE_RANGE_MAX:
+        exclude.append(f"14일 횡보폭 {range14:.1f}% (20% 초과)")
+    if value < MA_BASE_MIN_VALUE:
+        exclude.append(f"24h 거래대금 {won_short(value)}원 (3억 미만)")
+    if ma_state is None:
+        exclude.append("7·14·30일선 수렴·돌파 직전 아님")
+
+    # 7) 점수 설계 (0~100)
+    # 7-1) 바닥권 위치 0~30: 저점~고점 중 25% 이하 최고, 45%에서 0
+    bottom_pts = 30.0 * clamp((MA_BASE_BOTTOM_PREF - bottom_pos) / 20.0, 0.0, 1.0)
+    # 7-2) 이평 겹침·돌파 직전 0~35: 세 선 간격(15) + 상태·근접도(20)
+    spread_pts = 15.0 * clamp((MA_BASE_SPREAD_MAX - spread) / (MA_BASE_SPREAD_MAX - 2.5), 0.0, 1.0)
+    if ma_state == "14일선 돌파 · 30일선 직전":
+        below30 = max(0.0, -gap30)
+        stage_pts = 20.0 * clamp(1.0 - below30 / 3.5, 0.55, 1.0)
+    elif ma_state == "14·30일선 돌파 직전":
+        dist = max(0.0, -max(gap14, gap30)) if below else 0.0
+        stage_pts = 20.0 * clamp(1.0 - max(0.0, dist - 0.5) / 4.0, 0.55, 1.0)
+    elif ma_state == "겹침 수렴":
+        stage_pts = 18.0 if ma7_rising else 15.0
+    elif ma_state == "수렴 접근":
+        stage_pts = 8.0
+    else:
+        stage_pts = 0.0
+    ma_pts = spread_pts + stage_pts
+    # 7-3) 최근 일봉 횡보 안정성 0~20: 14일 변동폭(12) + 전일대비 안정(8)
+    range_pts = 12.0 * clamp((MA_BASE_RANGE_MAX - range14) / 13.0, 0.0, 1.0)
+    calm_pts = 8.0 * clamp(1.0 - abs(chg) / 6.0, 0.0, 1.0)
+    side_pts = range_pts + calm_pts
+    # 7-4) 유동성·조용한 거래대금 유입 0~15
+    if value >= 1e11:
+        liq_pts = 10.0
+    elif value >= 1e10:
+        liq_pts = 8.5
+    elif value >= 3e9:
+        liq_pts = 7.0
+    elif value >= 1e9:
+        liq_pts = 5.5
+    else:
+        liq_pts = 4.0
+    if 1.0 <= value_ratio <= 3.0:
+        flow_pts = 5.0 * clamp((value_ratio - 1.0) / 1.0, 0.0, 1.0)
+    elif 3.0 < value_ratio <= 6.0:
+        flow_pts = 5.0 - 3.0 * clamp((value_ratio - 3.0) / 3.0, 0.0, 1.0)
+    elif value_ratio > 6.0:
+        flow_pts = 1.0
+    else:
+        flow_pts = 0.0
+    liq_total = liq_pts + flow_pts
+
+    is_ma_base = len(exclude) == 0
+    score = round(clamp(bottom_pts + ma_pts + side_pts + liq_total, 0.0, 100.0), 1) if is_ma_base else 0.0
+
+    # 8) 이유 태그 (최대 3개)
+    tags = []
+    if bottom_pos <= MA_BASE_BOTTOM_STRONG:
+        tags.append(f"90일 저점~고점 중 {bottom_pos:.0f}% 강바닥")
+    elif bottom_pos <= MA_BASE_BOTTOM_PREF:
+        tags.append(f"90일 저점~고점 중 {bottom_pos:.0f}% 바닥권")
+    else:
+        tags.append(f"90일 저점~고점 중 {bottom_pos:.0f}%")
+    if ma_state == "14일선 돌파 · 30일선 직전":
+        tags.append(f"MA7 {gap14:+.1f}% · MA30 {gap30:+.1f}% 접근")
+    elif ma_state == "14·30일선 돌파 직전":
+        tags.append(f"MA7 우상향 · 14·30일선 {gap14:+.1f}%/{gap30:+.1f}%")
+    elif ma_state == "겹침 수렴":
+        tags.append(f"7·14·30일선 간격 {spread:.1f}% 겹침")
+    elif ma_state == "수렴 접근":
+        tags.append(f"7·14·30일선 간격 {spread:.1f}% 수렴")
+    tags.append(f"14일 횡보폭 {range14:.1f}% · 전일 {chg:+.1f}%")
+    if 1.0 <= value_ratio <= 3.0 and flow_pts >= 1.5:
+        tags.append(f"최근 3일 거래대금 평소 {value_ratio:.1f}배")
+    tags = tags[:3]
+
+    # 9) 상세 차트용 최근 35일 종가·MA7/14/30 시계열
+    series = []
+    start = max(0, len(closes) - MA_BASE_SERIES_N)
+    for idx in range(start, len(closes)):
+        end = idx + 1
+        row = {"t": daily[idx]["t"][:10], "c": round(closes[idx], 6), "m7": None, "m14": None, "m30": None}
+        if end >= 7:
+            row["m7"] = round(sum(closes[end - 7 : end]) / 7.0, 6)
+        if end >= 14:
+            row["m14"] = round(sum(closes[end - 14 : end]) / 14.0, 6)
+        if end >= 30:
+            row["m30"] = round(sum(closes[end - 30 : end]) / 30.0, 6)
+        series.append(row)
+
+    return {
+        "is_ma_base": bool(is_ma_base),
+        "ma_base_score": score,
+        "ma_state": ma_state,
+        "bottom_pos_pct": round(bottom_pos, 1),
+        "drawdown_pct": round(drawdown, 1),
+        "bottom_zone": bottom_zone,
+        "range_14d_pct": round(range14, 1),
+        "ma_spread_pct": round(spread, 2),
+        "gap_7_14_pct": round(gap14, 2),
+        "gap_7_30_pct": round(gap30, 2),
+        "ma7": round(ma7, 6),
+        "ma14": round(ma14, 6),
+        "ma30": round(ma30, 6),
+        "ma7_prev": round(ma7_prev, 6),
+        "ma14_prev": round(ma14_prev, 6),
+        "ma30_prev": round(ma30_prev, 6),
+        "ma7_rising": bool(ma7_rising),
+        "ma14_rising": bool(ma14_rising),
+        "ma30_rising": bool(ma30_rising),
+        "high_90d": price_round(hi),
+        "low_90d": price_round(lo),
+        "value_ratio": round(value_ratio, 2),
+        "days": len(daily),
+        "exclude_reasons": exclude,
+        "components": {
+            "bottom": round(bottom_pts, 1),
+            "spread": round(spread_pts, 1),
+            "stage": round(stage_pts, 1),
+            "range": round(range_pts, 1),
+            "calm": round(calm_pts, 1),
+            "liquidity": round(liq_pts, 1),
+            "flow": round(flow_pts, 1),
+        },
+        "tags": tags,
+        "series": series,
+    }
+
+
 def build_recommendations(analyzed, ticker):
     """오르기 전(선취매) TOP 3, 차선 후보(watch), 제외된 이미 오른 종목 기록을 만든다."""
     rows = []
@@ -2881,7 +3161,7 @@ def build_recommendations(analyzed, ticker):
         )
     rec_meta = {
         "version": "presurge-v2",
-        "criteria": "전일 -8%~+8% · 3시간 +4.5% 미만 · 6시간 +6.5% 미만 · RSI 65 미만 · BB %B 0.88 미만 · 급등 리더 제외 · 24h 거래대금 5억 이상 · 횡보 박스권 매집 가점(최대 6점)",
+        "criteria": "전일 -8%~+8% · 3시간 +4.5% 미만 · 6시간 +6.5% 미만 · RSI 65 미만 · BB %B 0.88 미만 · 급등 리더 제외 · 24h 거래대금 5억 이상 · 횡보 박스권 매집 가점(최대 6점) · 바닥 이평수렴(7·14·30일선) 가점(최대 6점)",
         "strict_count": len(recs),
         "strict_target": PRE_TOP_N,
         "watch_count": len(watch_items),
@@ -3340,6 +3620,11 @@ def build_scan():
             det["sideways"] = _sideways_metrics(det, ticker[sym])
         except Exception:
             det["sideways"] = {"is_sideways": False, "sideways_score": 0.0}
+        # 바닥 이평수렴 판정 — 일봉 30개 이상 + is_leader가 정해진 뒤 계산한다.
+        try:
+            det["ma_base"] = _ma_base_metrics(det.get("_daily") or [], ticker[sym], det)
+        except Exception:
+            det["ma_base"] = {"is_ma_base": False, "ma_base_score": 0.0, "ma_state": None}
 
         # public candidate row for /api/load (목록에서는 쓰지 않는 시리즈·신호 상세는 빼서 응답을 가볍게 유지)
         sc = det["scores"]
@@ -3474,6 +3759,46 @@ def build_scan():
         "sideways_candidates": len(sideways_dets),
     }
 
+    # ---- 바닥 이평수렴 상위 종목(컴팩트 요약: /api/load 64KB 제한을 위해 짧은 필드명 사용)
+    # s=심볼, n=이름, p=현재가, ch=전일대비%, sc=점수, st=상태, bp=바닥위치%, dd=고점대비낙폭%,
+    # m7/m14/m30=7·14·30일 이평, sp=세 선 간격%, g14/g30=MA7의 14·30일선 대비 이격%, rg=14일 횡보폭%, val=거래대금, tg=이유 태그
+    ma_base_dets = [det for det in analyzed if (det.get("ma_base") or {}).get("is_ma_base")]
+    ma_base_dets.sort(
+        key=lambda d: (-(d["ma_base"].get("ma_base_score") or 0.0), -(d.get("value_24h") or 0.0))
+    )
+    ma_base_picks = []
+    for i, det in enumerate(ma_base_dets[:MA_BASE_PICK_N]):
+        mb = det["ma_base"]
+        ma_base_picks.append(
+            {
+                "rank": i + 1,
+                "s": det["symbol"],
+                "n": det["name"],
+                "p": det["price"],
+                "ch": det["change_24h"],
+                "sc": mb["ma_base_score"],
+                "st": mb["ma_state"],
+                "bp": mb["bottom_pos_pct"],
+                "dd": mb["drawdown_pct"],
+                "m7": mb["ma7"],
+                "m14": mb["ma14"],
+                "m30": mb["ma30"],
+                "sp": mb["ma_spread_pct"],
+                "g14": mb["gap_7_14_pct"],
+                "g30": mb["gap_7_30_pct"],
+                "rg": mb["range_14d_pct"],
+                "val": won_short(det["value_24h"]),
+                "tg": mb.get("tags") or [],
+            }
+        )
+    ma_base_meta = {
+        "version": MA_BASE_META_VERSION,
+        "criteria": "일봉 30개 이상 · 최근 90일 저점~고점 중 45% 이하 선호(55% 초과 제외) · 전일 -5%~+6% 안정권 · 14일 횡보폭 20% 이하 · 7·14·30일선 겹침(간격 5.5% 이하) 또는 돌파 직전 · 24h 거래대금 3억 원 이상 · 급등 리더·스테이블코인 제외",
+        "count": len(ma_base_picks),
+        "pool_size": len(analyzed),
+        "matched": len(ma_base_dets),
+    }
+
     payload = {
         "updated_at": now_ts,
         "updated_label": datetime.fromtimestamp(now_ts, KST).strftime("%m/%d %H:%M"),
@@ -3485,6 +3810,8 @@ def build_scan():
         "rec_meta": rec_meta,
         "sideways_picks": sideways_picks,
         "sideways_meta": sideways_meta,
+        "ma_base_picks": ma_base_picks,
+        "ma_base_meta": ma_base_meta,
         "leaders": public_leaders,
         "leaders_3m": public_leaders_3m(lib3m),
         "leaders_3m_meta": leaders_3m_meta(lib3m),
@@ -3496,6 +3823,7 @@ def build_scan():
             "recommendations": len(recommendations),
             "watch_recommendations": len(watch_recommendations),
             "sideways": len(sideways_picks),
+            "ma_base": len(ma_base_picks),
         },
     }
     cache_set(SCAN_KEY, payload)
@@ -3548,6 +3876,7 @@ def finalize_detail(det, leaders=None):
         "box_low": (det.get("sideways") or {}).get("box_low"),
         "box_high": (det.get("sideways") or {}).get("box_high"),
         "sideways": det.get("sideways"),
+        "ma_base": det.get("ma_base"),
         "is_leader": bool(det.get("is_leader")),
         "updating": False,
     }
@@ -3556,7 +3885,7 @@ def finalize_detail(det, leaders=None):
 def get_scan(force=False):
     if not force:
         cached, _ = cache_get(SCAN_KEY, SCAN_TTL)
-        if cached and "recommendations" in cached and "rec_meta" in cached and "leaders_3m" in cached and "sideways_picks" in cached:
+        if cached and "recommendations" in cached and "rec_meta" in cached and "leaders_3m" in cached and "sideways_picks" in cached and "ma_base_picks" in cached:
             return cached
     try:
         return build_scan()
@@ -3588,11 +3917,13 @@ def get_scan(force=False):
             "rec_meta": None,
             "sideways_picks": [],
             "sideways_meta": None,
+            "ma_base_picks": [],
+            "ma_base_meta": None,
             "leaders": [],
             "leaders_3m": [],
             "leaders_3m_meta": leaders_3m_meta(None),
             "candidates": [],
-            "counts": {"candidates": 0, "leaders": 0, "leaders_3m": 0, "recommendations": 0, "sideways": 0},
+            "counts": {"candidates": 0, "leaders": 0, "leaders_3m": 0, "recommendations": 0, "sideways": 0, "ma_base": 0},
         }
 
 
@@ -3650,7 +3981,7 @@ def api_coin(symbol):
         return jsonify({"error": "잘못된 심볼입니다."}), 400
 
     cached, _ = cache_get(f"{DETAIL_KEY_PREFIX}{sym}", CANDLE_TTL)
-    if cached and "pattern_3m" in cached:
+    if cached and "pattern_3m" in cached and "ma_base" in cached:
         try:
             live_ticker, _ = get_live_ticker()
             cached = apply_ticker_overlay(cached, live_ticker)
@@ -3735,6 +4066,10 @@ def api_coin(symbol):
         det["sideways"] = _sideways_metrics(det, t)
     except Exception:
         det["sideways"] = None
+    try:
+        det["ma_base"] = _ma_base_metrics(det.get("_daily") or [], t, det)
+    except Exception:
+        det["ma_base"] = None
     payload = finalize_detail(det)
     try:
         live_ticker, _ = get_live_ticker()

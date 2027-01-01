@@ -848,6 +848,7 @@
   var TABS = [
     { id: "rec", label: "오르기 전 추천" },
     { id: "sideways", label: "횡보 매집" },
+    { id: "mabase", label: "바닥 이평수렴" },
     { id: "top", label: "종합 급등 TOP" },
     { id: "volume", label: "거래량 폭발" },
     { id: "momentum", label: "보조지표 반등" },
@@ -1109,7 +1110,7 @@
       }).join(" · ");
       html += '<p class="rec-excluded">추격 매수 방지로 제외한 이미 오른 종목: ' + exTxt + '</p>';
     }
-    html += '<p class="rec-foot">전일 등락률 -8%~+8%, 최근 3시간 +4.5% 미만·6시간 +6.5% 미만, RSI 65 미만, 볼린저 밴드 내 88% 미만, 최근 급등 기준 종목 제외, 24h 거래대금 5억 원 이상을 통과한 종목 중 변동성 압축(볼린저 스퀴즈)·조용한 거래량 유입·추세 전환 직전 신호·과거 급등 직전 패턴 유사도가 높은 순서로 고른 참고 목록입니다. 이미 오른 종목은 점수를 낮추거나 제외했고, 통과 종목이 3개보다 적어도 억지로 채우지 않습니다. 횡보 박스권 매집 종목에는 최대 6점을 더해 자연스럽게 경쟁하도록 했습니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 지지·목표 가격대는 최근 60분봉·일봉과 볼린저밴드 기반 참고용이며 투자 권유가 아닙니다.</p>';
+    html += '<p class="rec-foot">전일 등락률 -8%~+8%, 최근 3시간 +4.5% 미만·6시간 +6.5% 미만, RSI 65 미만, 볼린저 밴드 내 88% 미만, 최근 급등 기준 종목 제외, 24h 거래대금 5억 원 이상을 통과한 종목 중 변동성 압축(볼린저 스퀴즈)·조용한 거래량 유입·추세 전환 직전 신호·과거 급등 직전 패턴 유사도가 높은 순서로 고른 참고 목록입니다. 이미 오른 종목은 점수를 낮추거나 제외했고, 통과 종목이 3개보다 적어도 억지로 채우지 않습니다. 횡보 박스권 매집 종목과 바닥 이평수렴(7·14·30일선) 종목에는 각각 최대 6점을 더해 자연스럽게 경쟁하도록 했습니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 지지·목표 가격대는 최근 60분봉·일봉과 볼린저밴드 기반 참고용이며 투자 권유가 아닙니다.</p>';
     var swPicks = (stateData && stateData.sideways_picks) || [];
     if (swPicks.length) {
       var swPrev = swPicks.slice(0, 3).map(function (x) {
@@ -1118,6 +1119,16 @@
       html += '<button type="button" class="sw-banner" data-goto-tab="sideways" aria-label="횡보 매집 탭 열기">' +
         '<span class="sw-banner-k">횡보 매집 ' + swPicks.length + '종목 · 1순위 ' + esc(swPicks[0].name) + ' ' + Number(swPicks[0].sideways_score).toFixed(1) + '점</span>' +
         '<span class="sw-banner-v">' + swPrev + ' — 박스권에서 조용히 매집 중 · 눌러서 횡보 매집 탭 보기</span>' +
+      '</button>';
+    }
+    var mbPicks = (stateData && stateData.ma_base_picks) || [];
+    if (mbPicks.length) {
+      var mbPrev = mbPicks.slice(0, 3).map(function (x) {
+        return esc(x.n) + " " + Number(x.sc).toFixed(1) + "점";
+      }).join(" · ");
+      html += '<button type="button" class="sw-banner" data-goto-tab="mabase" aria-label="바닥 이평수렴 탭 열기">' +
+        '<span class="sw-banner-k">바닥 이평수렴 ' + mbPicks.length + '종목 · 1순위 ' + esc(mbPicks[0].n) + ' ' + Number(mbPicks[0].sc).toFixed(1) + '점</span>' +
+        '<span class="sw-banner-v">' + mbPrev + ' — 바닥권에서 7·14·30일선 겹침·돌파 직전 · 눌러서 바닥 이평수렴 탭 보기</span>' +
       '</button>';
     }
     el.innerHTML = html;
@@ -1165,11 +1176,51 @@
     return html;
   }
 
+  /* ---------------- 바닥 이평수렴 ---------------- */
+  function maBaseCardHtml(r) {
+    var tags = r.tg || [];
+    var parts = [];
+    parts.push('<span class="rec-metric">바닥 위치<b>' + Number(r.bp).toFixed(0) + '%</b></span>');
+    if (r.dd != null) parts.push('<span class="rec-metric">고점 대비<b>' + fmtSigned(r.dd, 0) + '%</b></span>');
+    if (r.rg != null) parts.push('<span class="rec-metric">14일 횡보폭<b>' + Number(r.rg).toFixed(1) + '%</b></span>');
+    if (r.sp != null) parts.push('<span class="rec-metric">이평 간격<b>' + Number(r.sp).toFixed(1) + '%</b></span>');
+    return '<div class="rec-card sw-card mabase-card rank' + r.rank + '" role="button" tabindex="0" data-mabase-sym="' + esc(r.s) + '" aria-label="' + r.rank + '위 ' + esc(r.n) + ' ' + esc(r.st || "") + ' — 상세 분석 보기">' +
+      '<div class="rec-top"><span class="rec-rank">' + r.rank + '</span>' +
+        (r.st ? '<span class="rec-badge strong">' + esc(r.st) + '</span>' : '') +
+        '<span class="rec-pick"><b>' + Number(r.sc).toFixed(1) + '</b>점</span></div>' +
+      '<div class="rec-name-row"><span class="rec-name">' + esc(r.n) + ' <span class="coin-sym">' + esc(r.s) + '</span></span></div>' +
+      '<div class="rec-price-row"><span class="rec-price" data-p="' + esc(r.s) + '">' + fmtPrice(r.p) + '</span><span class="change ' + chgCls(r.ch) + '" data-ch="' + esc(r.s) + '">' + fmtChg(r.ch) + ' (전일대비)</span></div>' +
+      '<div class="rec-levels">' +
+        '<div class="rec-level"><span class="k">7일 / 14일 / 30일 이평선</span><span class="v">' + fmtPrice(r.m7) + ' / ' + fmtPrice(r.m14) + ' / ' + fmtPrice(r.m30) + '</span><span class="s">MA7 14일선 대비 ' + fmtSigned(r.g14, 1) + '% · 30일선 대비 ' + fmtSigned(r.g30, 1) + '%</span></div>' +
+        '<div class="rec-level"><span class="k">바닥 위치 (최근 90일)</span><span class="v">저점~고점 중 ' + Number(r.bp).toFixed(0) + '%</span><span class="s">고점 대비 ' + fmtSigned(r.dd, 1) + '%' + (r.val ? ' · 24h 거래대금 ' + esc(r.val) + '원' : '') + '</span></div>' +
+      '</div>' +
+      '<div class="rec-metrics">' + parts.join("") + '</div>' +
+      (tags.length ? '<div class="rec-tags">' + tags.map(function (t) { return '<span class="rec-tag">' + esc(t) + '</span>'; }).join("") + '</div>' : "") +
+    '</div>';
+  }
+  function renderMaBaseHtml() {
+    var picks = (stateData && stateData.ma_base_picks) || [];
+    var stamp = stateData && stateData.updated_label ? esc(stateData.updated_label) + " 기준" : "";
+    var html = '<section class="rec-section" aria-label="바닥 이평수렴 종목">' +
+      '<div class="rec-head"><h2 class="rec-title"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg>바닥 이평수렴 종목</h2>' +
+      '<span class="rec-sub">' + stamp + '</span></div>' +
+      '<p class="rec-criteria">일봉 30개 이상 · 바닥권 횡보 + 7일선이 14·30일선과 겹침(간격 5.5% 이하) 또는 14·30일선 돌파 직전 · 전일 -5%~+6% · 14일 횡보폭 20% 이하 · 24h 거래대금 3억↑ · 급등 리더·스테이블 제외</p>';
+    if (!picks.length) {
+      html += '<div class="card"><div class="empty">지금은 바닥 이평수렴 조건을 모두 만족하는 종목이 없습니다. 잠시 후 실시간 재스캔해 보세요.</div></div></section>';
+      return html;
+    }
+    html += '<div class="sw-list">' + picks.map(maBaseCardHtml).join("") + '</div>' +
+      '<p class="rec-foot">점수(100점) = 바닥 위치 30점(최근 90일 저점~고점 중 25% 이하 최고) + 7·14·30일선 겹침·돌파 직전 35점(세 선 간격이 좁고 7일선이 우상향으로 가까이 접근할수록 높음) + 최근 일봉 횡보 안정성 20점 + 유동성·조용한 거래대금 유입 15점. 일봉 종가 기준 단순이동평균이며 기술적 지표 기반 참고용으로 급등을 보장하지 않습니다.</p>' +
+    '</section>';
+    return html;
+  }
+
   /* ---------------- chips ---------------- */
   function countFor(tab) {
     var c = (stateData && stateData.candidates) || [];
     if (tab === "rec") return ((stateData && stateData.recommendations) || []).length;
     if (tab === "sideways") return ((stateData && stateData.sideways_picks) || []).length;
+    if (tab === "mabase") return ((stateData && stateData.ma_base_picks) || []).length;
     if (tab === "watch") return watchList().length;
     if (tab === "pattern") return c.filter(function (x) { return x.pattern_match; }).length;
     return c.length;
@@ -1401,6 +1452,8 @@
       html += rowsCardHtml("오르기 전 추천 후보", "선취매 점수 순 · 이미 오른 종목은 제외·감점", recRows, "후보가 없습니다.");
     } else if (activeTab === "sideways") {
       html += renderSidewaysHtml();
+    } else if (activeTab === "mabase") {
+      html += renderMaBaseHtml();
     } else if (activeTab === "top") {
       html += rowsCardHtml("종합 급등 TOP", "거래량·관심도·추세·모멘텀 100점 종합 점수 순", sortedCandidates("top").map(function (c) { return rowHtml(c, "top"); }).join(""), "후보가 없습니다.");
     } else if (activeTab === "volume") {
@@ -1585,6 +1638,40 @@
     return s;
   }
 
+  function buildMaBaseChart(series) {
+    var rows = (series || []).filter(function (r) { return r && r.c != null; });
+    if (rows.length < 2) return '<div class="empty">이평선 차트에 표시할 일봉이 부족합니다.</div>';
+    var W = 360, H = 200, padL = 6, padR = 6, padT = 12, padB = 10;
+    var lo = Infinity, hi = -Infinity;
+    rows.forEach(function (r) {
+      [r.c, r.m7, r.m14, r.m30].forEach(function (v) {
+        if (v != null && isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+      });
+    });
+    if (!(hi > lo)) { hi = lo + 1; }
+    var pad = (hi - lo) * 0.05; lo -= pad; hi += pad;
+    var n = rows.length;
+    var X = function (i) { return padL + i * (W - padL - padR) / (n - 1); };
+    var Y = function (v) { return padT + (hi - v) / (hi - lo) * (H - padT - padB); };
+    var s = '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="최근 일봉 종가와 7·14·30일 이동평균선 차트">';
+    [0.25, 0.5, 0.75].forEach(function (f) {
+      var y = padT + f * (H - padT - padB);
+      s += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + y.toFixed(1) + '" y2="' + y.toFixed(1) + '" stroke="var(--track)" stroke-width="1"/>';
+    });
+    var p30 = linePath(rows.map(function (r) { return r.m30; }), X, Y);
+    var p14 = linePath(rows.map(function (r) { return r.m14; }), X, Y);
+    var p7 = linePath(rows.map(function (r) { return r.m7; }), X, Y);
+    var pc = linePath(rows.map(function (r) { return r.c; }), X, Y);
+    if (p30) s += '<path d="' + p30 + '" fill="none" stroke="var(--faint)" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round" stroke-linecap="round"/>';
+    if (p14) s += '<path d="' + p14 + '" fill="none" stroke="var(--violet)" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>';
+    if (p7) s += '<path d="' + p7 + '" fill="none" stroke="var(--amber)" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>';
+    if (pc) s += '<path d="' + pc + '" fill="none" stroke="var(--key)" stroke-width="1.2" stroke-opacity=".7" stroke-linejoin="round" stroke-linecap="round"/>';
+    var last = rows[n - 1];
+    s += '<circle cx="' + X(n - 1).toFixed(1) + '" cy="' + Y(last.c).toFixed(1) + '" r="2.8" fill="var(--key)"/>';
+    s += '</svg>';
+    return s;
+  }
+
   function buildCompareChart(a, b, ariaLabel) {
     a = a || []; b = b || [];
     if (a.length < 2 || b.length < 2) return "";
@@ -1690,6 +1777,37 @@
         '</div>' +
         (sdTags ? '<div style="margin-top:8px">' + sdTags + '</div>' : '') +
         '<p class="card-note" style="margin-top:8px">기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 박스 하단·상단은 24시간 고가·저가 기준 참고 구간입니다.</p>' +
+      '</section>';
+    }
+
+    // 바닥권 일봉 7·14·30일선 분석
+    var mb = d.ma_base;
+    if (mb && mb.ma7 != null) {
+      var mbTags = (mb.tags && mb.tags.length) ? recTagsHtml({ reason_tags: mb.tags }) : "";
+      var mbSub = (mb.bottom_pos_pct != null ? "최근 90일 저점~고점 중 " + Math.round(mb.bottom_pos_pct) + "% · " : "") + "이평수렴 점수 " + Number(mb.ma_base_score || 0).toFixed(1) + "점";
+      var mbSeries = mb.series || [];
+      html += '<section class="card rec-detail mabase-detail">' +
+        '<div class="card-head" style="padding:0 0 8px"><h2 class="card-title">바닥권 일봉 7·14·30일선 분석</h2>' +
+        '<span class="card-sub">' + esc(mbSub) + '</span></div>' +
+        '<div class="rec-detail-top">' +
+          (mb.ma_state ? '<span class="rec-badge strong">' + esc(mb.ma_state) + '</span>' : '<span class="rec-badge">이평 수렴 아님</span>') +
+          (mb.bottom_zone ? '<span class="rec-stage">' + esc(mb.bottom_zone) + '</span>' : '') +
+          '<span class="rec-detail-score">바닥 이평수렴 점수<b>' + Number(mb.ma_base_score || 0).toFixed(1) + '</b></span></div>' +
+        '<div class="rec-levels" style="margin-top:8px">' +
+          '<div class="rec-level"><span class="k">7일 / 14일 / 30일 이평선</span><span class="v">' + fmtPrice(mb.ma7) + ' / ' + fmtPrice(mb.ma14) + ' / ' + fmtPrice(mb.ma30) + '</span><span class="s">세 선 간격 ' + Number(mb.ma_spread_pct).toFixed(2) + '% · MA7 ' + (mb.ma7_rising ? '상향' : '하향') + ' 기울기</span></div>' +
+          '<div class="rec-level"><span class="k">7일선 이격 (14일·30일 대비)</span><span class="v">' + fmtSigned(mb.gap_7_14_pct, 2) + '% / ' + fmtSigned(mb.gap_7_30_pct, 2) + '%</span><span class="s">양수면 7일선이 14·30일선 위</span></div>' +
+          '<div class="rec-level"><span class="k">바닥 위치 · 고점 대비 낙폭</span><span class="v">저점~고점 중 ' + Math.round(mb.bottom_pos_pct) + '%</span><span class="s">90일 고점 ' + fmtPrice(mb.high_90d) + ' 대비 ' + fmtSigned(mb.drawdown_pct, 1) + '%</span></div>' +
+          '<div class="rec-level"><span class="k">최근 14일 일봉 횡보폭</span><span class="v">' + Number(mb.range_14d_pct).toFixed(1) + '%</span><span class="s">전일대비 ' + fmtSigned(d.change_24h, 1) + '% · 최근 3일 거래대금 평소 ' + Number(mb.value_ratio != null ? mb.value_ratio : 1).toFixed(1) + '배</span></div>' +
+        '</div>' +
+        '<div class="chart-wrap">' + buildMaBaseChart(mbSeries) + '</div>' +
+        '<div class="legend">' +
+          '<span><i class="lg cur"></i>일봉 종가</span><span><i class="lg ema5"></i>MA 7일</span>' +
+          '<span><i class="lg ema20"></i>MA 14일</span><span><i class="lg bb"></i>MA 30일</span>' +
+        '</div>' +
+        '<div class="chart-foot"><span>' + esc(mbSeries.length ? mbSeries[0].t : "") + '</span><span>' + esc(mbSeries.length ? mbSeries[mbSeries.length - 1].t : "") + '</span></div>' +
+        (mbTags ? '<div style="margin-top:8px">' + mbTags + '</div>' : '') +
+        ((mb.exclude_reasons && mb.exclude_reasons.length) ? '<p class="rec-tier-reasons">제외 사유: ' + esc(mb.exclude_reasons.join(" · ")) + '</p>' : '') +
+        '<p class="card-note" style="margin-top:8px">일봉 종가 기준 단순이동평균(7·14·30일)과 최근 90일·14일 고가·저가로 계산한 참고 지표입니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다.</p>' +
       '</section>';
     }
 
@@ -1897,9 +2015,16 @@
   }
 
   function patchPriceRow(obj) {
-    if (!obj || !obj.symbol || !priceMap) return;
-    var p = priceMap[obj.symbol];
+    if (!obj || !(obj.symbol || obj.s) || !priceMap) return;
+    var p = priceMap[obj.symbol || obj.s];
     if (!p) return;
+    if (obj.s && obj.p != null) {
+      // ma_base_picks 컴팩트 행(s/p/ch/val)
+      obj.p = p.price;
+      obj.ch = p.change_24h;
+      if (obj.val != null && p.value_short != null) obj.val = p.value_short;
+      return;
+    }
     obj.price = p.price;
     obj.change_24h = p.change_24h;
     if (obj.value_short != null && p.value_short != null) obj.value_short = p.value_short;
@@ -1934,6 +2059,7 @@
     (stateData.recommendations || []).forEach(patchPriceRow);
     (stateData.watch_recommendations || []).forEach(patchPriceRow);
     (stateData.sideways_picks || []).forEach(patchPriceRow);
+    (stateData.ma_base_picks || []).forEach(patchPriceRow);
     (stateData.leaders || []).forEach(patchPriceRow);
     if (searchResults) searchResults.forEach(patchPriceRow);
     Object.keys(detailCache).forEach(function (sym) { patchPriceRow(detailCache[sym].data); });
@@ -2099,6 +2225,8 @@
     if (row) openDetail(row.getAttribute("data-sym"));
     var swc = e.target.closest("[data-sideways-sym]");
     if (swc) openDetail(swc.getAttribute("data-sideways-sym"));
+    var mbc = e.target.closest("[data-mabase-sym]");
+    if (mbc) openDetail(mbc.getAttribute("data-mabase-sym"));
   });
   $("main").addEventListener("keydown", function (e) {
     if (e.key !== "Enter" && e.key !== " ") return;
@@ -2106,6 +2234,8 @@
     if (row && e.target === row) { e.preventDefault(); openDetail(row.getAttribute("data-sym")); }
     var swc = e.target.closest("[data-sideways-sym]");
     if (swc && e.target === swc) { e.preventDefault(); openDetail(swc.getAttribute("data-sideways-sym")); }
+    var mbc = e.target.closest("[data-mabase-sym]");
+    if (mbc && e.target === mbc) { e.preventDefault(); openDetail(mbc.getAttribute("data-mabase-sym")); }
   });
 
   $("recSection").addEventListener("click", function (e) {

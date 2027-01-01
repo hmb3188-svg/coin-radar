@@ -1125,8 +1125,8 @@
     var html = head;
     if (recs.length) {
       var dist = meta.matched_dist || {};
-      var distTxt = [4, 3, 2, 1, 0].map(function (k) { return k + "개 축 " + (dist[String(k)] || 0) + "종목"; }).join(" · ");
-      html += '<p class="rec-notice"><b>' + esc((meta.as_of_label || stateData.updated_label || "") + " 기준") + '</b> · 3개 축 이상 동시 충족 ' + ((dist["4"] || 0) + (dist["3"] || 0)) + '종목 (4축 ' + (dist["4"] || 0) + ' · 3축 ' + (dist["3"] || 0) + ' · 2축 ' + (dist["2"] || 0) + ') — ' + esc(distTxt) + '</p>';
+      var distTxt = [4, 3, 2, 1].map(function (k) { return k + "개 축 충족 " + (dist[String(k)] || 0) + "종목"; }).join(" · ");
+      html += '<p class="rec-notice"><b>' + esc((meta.as_of_label || stateData.updated_label || "") + " 기준") + '</b> · 3개 축 이상 동시 충족 ' + ((dist["4"] || 0) + (dist["3"] || 0)) + '종목 — ' + esc(distTxt) + '</p>';
     }
     if (!recs.length) {
       html += '<div class="card"><div class="empty">' + esc(rmeta.shortfall_note || "지금은 통합 추론 조건을 통과한 종목이 없습니다. 잠시 후 실시간 재스캔해 보세요.") + '</div></div>';

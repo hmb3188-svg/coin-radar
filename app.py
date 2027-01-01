@@ -46,10 +46,11 @@ HEADERS = {
     "Accept": "application/json",
 }
 
-CANDIDATE_LIMIT = 20
-TOP_VALUE_N = 12
-TOP_GAINER_N = 10
+CANDIDATE_LIMIT = 22
+TOP_VALUE_N = 16
+TOP_GAINER_N = 8
 MIN_GAINER_VALUE = 1e8  # 1억 원: ignore dust coins in the 24h gainer pool
+QUIET_MIN_VALUE = 5e8  # 5억 원: 오르기 전 후보(조용한 유동성 종목) 최소 거래대금
 LEADER_MIN_VALUE = 5e8  # 5억 원: liquidity floor for a "surge leader"
 HOUR_BARS = 120
 DAY_BARS = 110
@@ -320,7 +321,7 @@ def apply_ticker_overlay(payload, ticker):
             r["low_24h"] = price_round(t["low_24h"])
         return r
 
-    for key in ("candidates", "recommendations", "leaders"):
+    for key in ("candidates", "recommendations", "watch_recommendations", "leaders"):
         if isinstance(out.get(key), list):
             out[key] = [patch(x) for x in out[key]]
     if "symbol" in out and "price" in out:
@@ -1802,8 +1803,31 @@ def _won_price(p):
     return s + "원"
 
 
-def _rec_metrics(det, t):
-    """Pick-score inputs for one analyzed coin. Higher = better pre-surge setup."""
+# ---- 오르기 전(선취매) 추천 필터 기준 ----
+PRE_CHG_MIN = -8.0        # 전일대비 -8% 미만은 하락 추세로 제외
+PRE_CHG_MAX = 8.0         # 전일대비 +8% 초과는 이미 상승 중으로 간주해 TOP 3에서 제외
+PRE_GAIN3_MAX = 0.045     # 최근 3시간 +4.5% 이상 제외
+PRE_GAIN6_MAX = 0.065     # 최근 6시간 +6.5% 이상 제외
+PRE_RSI_MAX = 65.0        # RSI 65 이상 과열 제외 (32~63 선호)
+PRE_RSI_IDEAL_LO = 32.0
+PRE_RSI_IDEAL_HI = 63.0
+PRE_BB_MAX = 0.88         # 볼린저 %B 0.88 이상 상단 돌파 제외 (0.15~0.78 선호)
+PRE_BB_IDEAL_LO = 0.15
+PRE_BB_IDEAL_HI = 0.78
+PRE_MIN_VALUE = 5e8       # 24h 거래대금 5억 원 이상
+PRE_VOLX_MIN = 1.3        # 조용한 거래량 유입 구간 (평소 1.3~4.0배)
+PRE_VOLX_MAX = 4.0
+PRE_VOLX_BURST = 8.0      # 8배 초과는 이미 분출로 낮게 평가
+PRE_TOP_N = 3
+PRE_WATCH_N = 2
+
+SCAN_KEY = "scan_v3"
+DETAIL_KEY_PREFIX = "d_v3_"
+LEADER_FEATS_KEY = "leader_feats_v3"
+
+
+def _legacy_pick_score(det, t):
+    """이전(v2) 추천 점수. 새 로직에서 TOP 3가 어떻게 바뀌었는지 비교·표시용으로만 계산한다."""
     ind = det["indicators"]
     hourly = det.get("_hourly") or []
     closes = [c["c"] for c in hourly]
@@ -1814,8 +1838,6 @@ def _rec_metrics(det, t):
     bb = ind.get("bb_percent")
     volx = ind.get("recent_vol_mult")
     volx = float(volx) if volx is not None else 0.0
-    vm = ind.get("vol_mult")
-    vm = float(vm) if vm is not None else 0.0
     e5, e20, e60 = ind.get("ema5"), ind.get("ema20"), ind.get("ema60")
     ema_align = bool(e5 and e20 and e60 and e5 > e20 > e60)
     gain3 = (price / closes[-4] - 1.0) if len(closes) >= 4 and closes[-4] > 0 else 0.0
@@ -1830,7 +1852,6 @@ def _rec_metrics(det, t):
     total = det["scores"]["total"]
     is_leader = bool(det.get("is_leader"))
 
-    # ---- 과열 감점: RSI 극단 과열, 단기 폭등 직후, 이격 과대, 급등 기준 종목
     over = 0.0
     if rsi is not None:
         if rsi >= 78:
@@ -1869,7 +1890,6 @@ def _rec_metrics(det, t):
     if volx >= 9.0:
         over += 4.0
 
-    # ---- 가점: 종합 점수 + 유사패턴(60분봉 · 3개월 일봉) + 거래량 유입 + 추세/모멘텀 셋업
     pick = 0.45 * total
     if sim is not None:
         pick += 18.0 * clamp((sim - 35.0) / 50.0, 0.0, 1.0)
@@ -1908,58 +1928,231 @@ def _rec_metrics(det, t):
         pick += 5.0
     if det["value_24h"] < 5e8:
         pick -= 5.0
-    pick = round(clamp(pick - over, 0.0, 100.0), 1)
+    return round(clamp(pick - over, 0.0, 100.0), 1)
 
-    # ---- 추천 유형 분류용 점수
-    cat_breakout = 0.0
-    if bb is not None:
-        if 0.72 <= bb <= 1.06:
-            cat_breakout += 55.0 + (bb - 0.72) * 60.0
-        elif 0.6 <= bb < 0.72:
-            cat_breakout += 35.0
-        elif bb > 1.06:
-            cat_breakout += 30.0
-    if near_high:
-        cat_breakout += 14.0
-    cat_breakout += min(14.0, volx * 2.0)
-    if ema_align:
-        cat_breakout += 8.0
-    cat_breakout = clamp(cat_breakout, 0.0, 99.0)
 
-    if sim is not None and sim3 is not None:
-        cat_pattern = 0.45 * sim + 0.55 * sim3
-    elif sim is not None:
-        cat_pattern = float(sim)
-    elif sim3 is not None:
-        cat_pattern = float(sim3)
+def _rec_metrics(det, t):
+    """오르기 전(선취매·매집·압축) 점수 입력값.
+
+    이미 오른 종목은 하드 필터(pump_reasons)로 TOP 3에서 제외하고, 통과 종목은
+    변동성 압축·조용한 거래량 유입·추세 전환 직전 신호·패턴 유사도로 점수를 매긴다.
+    """
+    ind = det["indicators"]
+    inds = det.get("_inds") or {}
+    hourly = det.get("_hourly") or []
+    closes = [c["c"] for c in hourly]
+    price = t["price"]
+    chg24 = t["change_24h"]
+    value = t.get("value_24h") or det.get("value_24h") or 0.0
+    rsi = ind.get("rsi")
+    rsi_delta = ind.get("rsi_delta") or 0.0
+    bb = ind.get("bb_percent")
+    bb_pct = ind.get("bb_width_pctile")
+    volx = ind.get("recent_vol_mult")
+    volx = float(volx) if volx is not None else 0.0
+    vm = ind.get("vol_mult")
+    vm = float(vm) if vm is not None else 0.0
+    e5, e20, e60 = ind.get("ema5"), ind.get("ema20"), ind.get("ema60")
+    ema_align = bool(e5 and e20 and e60 and e5 > e20 > e60)
+    ema_above = bool(e5 and e20 and e5 > e20)
+    cross_soon = bool(ind.get("ema_cross_soon"))
+    ema5_rising = bool(ind.get("ema5_rising"))
+    hist = ind.get("macd_hist")
+    hist_rising = bool(ind.get("hist_rising"))
+    hist_rising2 = bool(ind.get("hist_rising2"))
+    macd_state = ind.get("macd_state")
+    gain3 = (price / closes[-4] - 1.0) if len(closes) >= 4 and closes[-4] > 0 else 0.0
+    gain6 = (price / closes[-7] - 1.0) if len(closes) >= 7 and closes[-7] > 0 else 0.0
+    pm = det.get("pattern_match")
+    sim = pm["similarity"] if pm else None
+    p3 = det.get("pattern_3m")
+    sim3 = p3["similarity"] if p3 else None
+    is_leader = bool(det.get("is_leader"))
+
+    # ---- 볼린저 밴드폭 추세(스퀴즈): 현재 폭이 최근 평균·과거보다 좁아지고 있는지
+    bw_series = [w for w in (inds.get("bb_width") or []) if w is not None]
+    bw_now = bw_series[-1] if bw_series else ind.get("bb_width")
+    if len(bw_series) >= 4:
+        bw_avg12 = mean(bw_series[-12:])
     else:
-        cat_pattern = 0.0
+        bw_avg12 = bw_now
+    squeeze_ratio = (bw_now / bw_avg12) if (bw_now and bw_avg12 and bw_avg12 > 0) else 1.0
+    bw_6ago = bw_series[-7] if len(bw_series) >= 7 else (bw_series[0] if bw_series else None)
+    bw_change_pct = ((bw_now / bw_6ago - 1.0) * 100.0) if (bw_now and bw_6ago and bw_6ago > 0) else 0.0
 
-    cat_bottom = 10.0
-    if rsi is not None and rsi < 45:
-        cat_bottom += (45.0 - rsi) * 1.2
-        if rsi_delta > 0:
-            cat_bottom += 22.0
-    if bb is not None and bb < 0.3:
-        cat_bottom += (0.3 - bb) * 80.0
-    if ind.get("macd_hist") is not None and ind["macd_hist"] < 0 and ind.get("hist_rising"):
-        cat_bottom += 10.0
-    if chg24 <= -5:
-        cat_bottom += 8.0
-    cat_bottom = clamp(cat_bottom, 0.0, 95.0)
+    # ---- 하드 필터: 이미 오른/과열 종목(pump) vs 추세·유동성 사유(other)
+    pump_reasons = []
+    if chg24 > PRE_CHG_MAX:
+        pump_reasons.append(f"전일대비 {chg24:+.1f}% 이미 상승 (+{PRE_CHG_MAX:.0f}% 초과)")
+    if gain3 >= PRE_GAIN3_MAX:
+        pump_reasons.append(f"최근 3시간 {gain3 * 100:+.1f}% 상승 (+{PRE_GAIN3_MAX * 100:.1f}% 이상)")
+    if gain6 >= PRE_GAIN6_MAX:
+        pump_reasons.append(f"최근 6시간 {gain6 * 100:+.1f}% 상승 (+{PRE_GAIN6_MAX * 100:.1f}% 이상)")
+    if rsi is not None and rsi >= PRE_RSI_MAX:
+        pump_reasons.append(f"RSI {rsi:.1f} 과열 ({PRE_RSI_MAX:.0f} 이상)")
+    if bb is not None and bb >= PRE_BB_MAX:
+        pump_reasons.append(f"볼린저 밴드 내 {bb * 100:.0f}% 상단 돌파 ({PRE_BB_MAX * 100:.0f}% 이상)")
+    if is_leader:
+        pump_reasons.append("최근 급등 기준(리더) 종목")
+
+    other_blocks = []
+    if chg24 < PRE_CHG_MIN:
+        other_blocks.append(f"전일대비 {chg24:+.1f}% 급락세 ({PRE_CHG_MIN:.0f}% 미만)")
+    if value < PRE_MIN_VALUE:
+        other_blocks.append(f"24h 거래대금 {won_short(value)}원 (5억 미만)")
+    already_pumped = len(pump_reasons) > 0
+    strict_ok = (not pump_reasons) and (not other_blocks)
+    block_reasons = pump_reasons + other_blocks
+
+    # ---- 1) 변동성 압축(볼린저 스퀴즈) 0~30점 — 가장 중요한 선행 신호
+    sq = 0.0
+    if bb_pct is not None:
+        sq += 22.0 * clamp((0.45 - bb_pct) / 0.35, 0.0, 1.0)  # 밴드폭 하위 10% → 22점, 45% → 0점
+    else:
+        sq += 6.0
+    sq += 8.0 * clamp((1.0 - squeeze_ratio) / 0.25, 0.0, 1.0)  # 최근 12시간 평균 대비 75% 이하 → 8점
+    sq = min(30.0, sq)
+
+    # ---- 2) 조용한 거래량 유입 0~20점: 1.3~4.0배 점진 유입, 8배 초과 폭증은 낮게
+    vq = 0.0
+    if PRE_VOLX_MIN <= volx <= 2.2:
+        vq = 12.0 + 6.0 * clamp((volx - PRE_VOLX_MIN) / 0.7, 0.0, 1.0)
+    elif 2.2 < volx <= PRE_VOLX_MAX:
+        vq = 18.0 - 4.0 * clamp((volx - 2.2) / (PRE_VOLX_MAX - 2.2), 0.0, 1.0)
+    elif PRE_VOLX_MAX < volx <= PRE_VOLX_BURST:
+        vq = 14.0 - 11.0 * clamp((volx - PRE_VOLX_MAX) / (PRE_VOLX_BURST - PRE_VOLX_MAX), 0.0, 1.0)
+    elif 1.0 <= volx < PRE_VOLX_MIN:
+        vq = 6.0 * clamp((volx - 1.0) / (PRE_VOLX_MIN - 1.0), 0.0, 1.0)
+    elif volx > PRE_VOLX_BURST:
+        vq = 0.0
+    if PRE_VOLX_MIN <= volx <= PRE_VOLX_MAX and vm >= 1.5:
+        vq += 2.0
+    vq = min(20.0, vq)
+
+    # ---- 3) 추세 전환 직전 0~22점
+    tr = 0.0
+    if hist is not None and hist < 0 and hist_rising:
+        tr += 9.0
+        if hist_rising2:
+            tr += 4.0
+    elif macd_state == "cross_up":
+        tr += 10.0
+    elif macd_state == "golden":
+        tr += 5.0
+    if cross_soon:
+        tr += 8.0
+    elif ema_above:
+        tr += 3.0
+    elif e5 and e20 and ema5_rising:
+        tr += 3.0
+    if rsi is not None:
+        if PRE_RSI_IDEAL_LO <= rsi <= 55 and rsi_delta > 0:
+            tr += 5.0
+        elif 55 < rsi <= PRE_RSI_IDEAL_HI and rsi_delta > 0:
+            tr += 3.0
+        elif rsi < PRE_RSI_IDEAL_LO and rsi_delta > 0:
+            tr += 3.0
+    tr = min(22.0, tr)
+
+    # ---- 4) 가격이 아직 조용한 정도와 밴드 내 위치 0~14점
+    pq = 0.0
+    if -3.0 <= chg24 <= 5.0:
+        pq += 7.0
+    elif PRE_CHG_MIN <= chg24 <= PRE_CHG_MAX:
+        pq += 4.0
+    if bb is not None:
+        if 0.25 <= bb <= 0.62:
+            pq += 5.0
+        elif PRE_BB_IDEAL_LO <= bb < 0.25 or 0.62 < bb <= PRE_BB_IDEAL_HI:
+            pq += 3.0
+        elif bb < PRE_BB_IDEAL_LO:
+            pq += 1.0
+    if e20:
+        ext = price / e20 - 1.0
+        if -0.02 <= ext <= 0.06:
+            pq += 2.0
+    pq = min(14.0, pq)
+
+    # ---- 5) 과거 급등 직전 패턴 유사도 0~16점 (60분봉 + 3개월 일봉)
+    pt = 0.0
+    if sim is not None:
+        pt += 8.0 * clamp((sim - 40.0) / 45.0, 0.0, 1.0)
+    if sim3 is not None:
+        pt += 8.0 * clamp((sim3 - 40.0) / 45.0, 0.0, 1.0)
+    pt = min(16.0, pt)
+
+    # ---- 6) 유동성 0~6점
+    if value >= 5e10:
+        liq = 6.0
+    elif value >= 5e9:
+        liq = 4.5
+    elif value >= PRE_MIN_VALUE:
+        liq = 3.0
+    else:
+        liq = 0.0
+
+    # ---- 감점: 하드 필터 경계에 가까운 과열 조짐
+    over = 0.0
+    if chg24 > 5.0:
+        over += (chg24 - 5.0) * 1.5
+    if gain3 > 0.03:
+        over += (gain3 * 100.0 - 3.0) * 1.5
+    if gain6 > 0.045:
+        over += (gain6 * 100.0 - 4.5) * 1.5
+    if rsi is not None:
+        if rsi > 58.0:
+            over += (rsi - 58.0) * 1.5
+        elif rsi < 28.0:
+            over += (28.0 - rsi) * 1.0
+    if bb is not None:
+        if bb > 0.72:
+            over += (bb - 0.72) * 50.0
+        elif bb < 0.12:
+            over += (0.12 - bb) * 30.0
+    if volx > PRE_VOLX_MAX:
+        over += (volx - PRE_VOLX_MAX) * 2.0
+    if volx > PRE_VOLX_BURST:
+        over += 8.0
+    if is_leader:
+        over += 30.0
+    if value < PRE_MIN_VALUE:
+        over += 6.0
+
+    comp = {
+        "squeeze": round(sq, 1),
+        "volume": round(vq, 1),
+        "trend": round(tr, 1),
+        "quiet": round(pq, 1),
+        "pattern": round(pt, 1),
+        "liquidity": round(liq, 1),
+        "over": round(over, 1),
+    }
+    pre = round(clamp(sq + vq + tr + pq + pt + liq - over, 0.0, 100.0), 1)
+
+    # 차선 후보(엄격 조건에 하나 정도 못 미친 종목) 허용 범위
+    near_ok = (
+        PRE_CHG_MIN <= chg24 <= 10.0
+        and gain3 < 0.065
+        and gain6 < 0.09
+        and (rsi is None or rsi < 69.0)
+        and (bb is None or bb < 0.95)
+        and value >= 2e8
+    )
 
     return {
-        "pick": pick,
+        "pre": pre,
         "over": round(over, 1),
-        "total": total,
         "rsi": rsi,
         "rsi_delta": rsi_delta,
         "bb": bb,
+        "bb_pct": bb_pct,
         "volx": volx,
         "vm": vm,
         "chg24": chg24,
         "gain3": gain3,
         "gain6": gain6,
+        "squeeze_ratio": round(squeeze_ratio, 3),
+        "bw_change_pct": round(bw_change_pct, 1),
         "sim": sim,
         "leader_name": pm.get("leader_name") if pm else None,
         "sim3": sim3,
@@ -1969,126 +2162,151 @@ def _rec_metrics(det, t):
         "ref3_pct": p3.get("surge_pct") if p3 else None,
         "ref3_date": p3.get("surge_date") if p3 else None,
         "ref3_type": p3.get("pattern_type") if p3 else None,
-        "near_high": near_high,
         "ema_align": ema_align,
         "e5": e5,
         "e20": e20,
         "e60": e60,
-        "macd_state": ind.get("macd_state"),
-        "hist_rising": bool(ind.get("hist_rising")),
+        "macd_state": macd_state,
+        "hist": hist,
+        "hist_rising": hist_rising,
+        "hist_rising2": hist_rising2,
+        "cross_soon": cross_soon,
         "is_leader": is_leader,
-        "cat_breakout": round(cat_breakout, 1),
-        "cat_pattern": round(cat_pattern, 1),
-        "cat_bottom": round(cat_bottom, 1),
+        "value_24h": value,
+        "already_pumped": already_pumped,
+        "strict_ok": strict_ok,
+        "near_ok": near_ok,
+        "pump_reasons": pump_reasons,
+        "other_blocks": other_blocks,
+        "block_reasons": block_reasons,
+        "components": comp,
     }
 
 
-def _rec_badge(m, rank):
-    rsi, chg = m["rsi"], m["chg24"]
-    cats = {
-        "돌파 유망": m["cat_breakout"],
-        "패턴 유사": m["cat_pattern"],
-        "바닥 반등": m["cat_bottom"],
-    }
-    top_cat = max(cats.items(), key=lambda kv: kv[1])[0]
-    if rank == 1 and m["over"] < 12 and chg < 25 and (rsi is None or rsi < 72):
-        return "강력 추천"
-    if m["pick"] >= 72 and m["over"] < 8 and chg < 22 and (rsi is None or rsi < 70):
-        return "강력 추천"
-    if top_cat == "패턴 유사" and (m["cat_pattern"] or 0) >= 55:
+def _rec_stage(m):
+    comp = m["components"]
+    options = [
+        (comp["squeeze"] / 30.0, "에너지 응축"),
+        (comp["volume"] / 20.0, "거래량 유입 초입"),
+        (comp["trend"] / 22.0, "추세 전환 직전"),
+    ]
+    ratio, name = max(options, key=lambda x: x[0])
+    if ratio >= 0.45:
+        return name
+    if (m["sim3"] or 0) >= 60 or (m["sim"] or 0) >= 55:
+        return "급등 전 패턴 닮음"
+    return "조용한 매집"
+
+
+def _rec_tags(det, m):
+    """선정 이유 태그 2~3개. 첫 태그는 항상 '아직 조용한 가격'."""
+    tags = []
+    chg = m["chg24"]
+    if -3.0 <= chg <= 5.0:
+        tags.append(f"전일 {chg:+.1f}% 아직 조용")
+    else:
+        tags.append(f"전일 {chg:+.1f}% 초입 구간")
+    signals = []
+    if m["bb_pct"] is not None and m["bb_pct"] <= 0.3:
+        signals.append((m["components"]["squeeze"], f"BB 스퀴즈 압축 (밴드폭 하위 {max(1, round(m['bb_pct'] * 100))}%)"))
+    elif m["squeeze_ratio"] <= 0.88:
+        signals.append((m["components"]["squeeze"], f"BB 밴드폭 {(1.0 - m['squeeze_ratio']) * 100:.0f}% 수축"))
+    volx = m["volx"]
+    if PRE_VOLX_MIN <= volx <= PRE_VOLX_MAX:
+        signals.append((m["components"]["volume"], f"거래량 {volx:.1f}배 유입"))
+    elif 1.0 < volx < PRE_VOLX_MIN:
+        signals.append((m["components"]["volume"], f"거래량 {volx:.1f}배 소폭 증가"))
+    elif volx > PRE_VOLX_MAX:
+        signals.append((m["components"]["volume"], f"거래량 {volx:.1f}배 — 분출 조짐 주의"))
+    if m["cross_soon"]:
+        signals.append((m["components"]["trend"], "EMA 5선 골든크로스 임박"))
+    elif m["hist"] is not None and m["hist"] < 0 and m["hist_rising"]:
+        signals.append((m["components"]["trend"], "MACD 히스토그램 상승 전환"))
+    elif m["macd_state"] == "cross_up":
+        signals.append((m["components"]["trend"], "MACD 골든크로스 발생"))
+    elif m["macd_state"] == "golden":
+        signals.append((m["components"]["trend"], "MACD 양전세 유지"))
+    if m["rsi"] is not None and m["rsi_delta"] > 0 and m["rsi"] <= PRE_RSI_IDEAL_HI:
+        signals.append((m["components"]["quiet"] + m["components"]["trend"], f"RSI {m['rsi']:.1f} 상승 전환"))
+    if m["sim3"] is not None and m["sim3"] >= 60 and m.get("ref3_name"):
+        signals.append((m["components"]["pattern"], f"3개월 급등 사례와 {m['sim3']}% 유사"))
+    if m["sim"] is not None and m["sim"] >= 55 and m["leader_name"]:
+        signals.append((m["components"]["pattern"], f"{m['leader_name']} 급등 직전과 {m['sim']}% 유사"))
+    signals.sort(key=lambda x: -x[0])
+    for _, text in signals:
+        if len(tags) >= 3:
+            break
+        if text not in tags:
+            tags.append(text)
+    if len(tags) < 3 and m["rsi"] is not None and PRE_RSI_IDEAL_LO <= m["rsi"] <= PRE_RSI_IDEAL_HI:
+        tags.append(f"RSI {m['rsi']:.1f} 과열 전 구간")
+    if len(tags) < 3 and m["bb"] is not None and PRE_BB_IDEAL_LO <= m["bb"] <= PRE_BB_IDEAL_HI:
+        tags.append(f"볼린저 밴드 내 {m['bb'] * 100:.0f}% 안정권")
+    if len(tags) < 3 and m["value_24h"] >= PRE_MIN_VALUE:
+        tags.append(f"24h 거래대금 {won_short(m['value_24h'])}원")
+    if len(tags) < 3:
+        tags.append("거래량·추세 지켜보는 중")
+    return tags[:3]
+
+
+def _rec_badge(m, rank, tier="strict"):
+    if tier == "watch":
+        return "차선 후보"
+    pre = m["pre"]
+    if pre >= 62 or (rank == 1 and pre >= 55):
+        return "선취매 유력"
+    if pre >= 52:
+        return "매집 포착"
+    if (m["sim3"] or 0) >= 60 or (m["sim"] or 0) >= 55:
         return "패턴 유사"
-    if top_cat == "바닥 반등" and m["cat_bottom"] >= 55:
-        return "바닥 반등"
-    if top_cat == "돌파 유망" and m["cat_breakout"] >= 55:
-        return "돌파 유망"
-    if (m["cat_pattern"] or 0) >= 55:
-        return "패턴 유사"
-    if m["pick"] >= 60:
-        return "강력 추천"
-    return "돌파 유망"
+    return "조용한 반등"
 
 
 def _rec_factors(det, m):
-    """Ordered candidate reason lines (short)."""
+    """추천 상세에 보여 줄 선정 근거(오르기 전 신호 중심)."""
     factors = []
-    if m["volx"] >= 1.3:
-        factors.append(f"최근 3시간 거래대금이 직전 20시간 평균의 {m['volx']:.1f}배 — 거래량 유입")
-    elif m["vm"] >= 1.5:
-        factors.append(f"직전 60분 거래대금이 20시간 평균의 {m['vm']:.1f}배")
-    if m["sim"] is not None and m["sim"] >= 45:
+    if m["bb_pct"] is not None and m["bb_pct"] <= 0.3:
+        factors.append(
+            f"볼린저 밴드폭이 최근 60시간 중 하위 {max(1, round(m['bb_pct'] * 100))}% — 변동성 압축(스퀴즈)으로 확장 대기"
+        )
+    elif m["squeeze_ratio"] <= 0.88:
+        factors.append(
+            f"볼린저 밴드폭이 최근 12시간 평균보다 {(1.0 - m['squeeze_ratio']) * 100:.0f}% 좁아짐 — 에너지 응축"
+        )
+    volx = m["volx"]
+    if PRE_VOLX_MIN <= volx <= PRE_VOLX_MAX:
+        factors.append(
+            f"최근 3시간 거래대금이 직전 20시간 평균의 {volx:.1f}배 — 가격은 조용한데 거래량만 점진 유입"
+        )
+    elif 1.0 < volx < PRE_VOLX_MIN:
+        factors.append(f"최근 3시간 거래대금이 직전 20시간 평균의 {volx:.1f}배 — 거래량 서서히 증가")
+    elif volx > PRE_VOLX_MAX:
+        factors.append(f"최근 3시간 거래대금이 직전 20시간 평균의 {volx:.1f}배 — 거래량 급증, 분출 여부 주의")
+    if m["cross_soon"]:
+        factors.append("EMA 5선이 EMA 20선 아래에서 수렴·상승 — 골든크로스 임박")
+    elif m["hist"] is not None and m["hist"] < 0 and m["hist_rising"]:
+        factors.append("MACD 히스토그램이 음수 구간에서 상승 전환 — 하락 모멘텀 둔화")
+    elif m["macd_state"] in ("cross_up", "golden"):
+        factors.append("MACD 골든크로스 상태 — 상승 모멘텀 전환")
+    if m["rsi"] is not None and m["rsi"] < PRE_RSI_MAX:
+        if m["rsi_delta"] > 0 and m["rsi"] >= PRE_RSI_IDEAL_LO:
+            factors.append(f"RSI(14) {m['rsi']:.1f} — 과열(65) 전 구간에서 상승 전환")
+        elif PRE_RSI_IDEAL_LO <= m["rsi"] <= PRE_RSI_IDEAL_HI:
+            factors.append(f"RSI(14) {m['rsi']:.1f} — 중립권, 상승 여력")
+    if m["sim"] is not None and m["sim"] >= 45 and m["leader_name"]:
         factors.append(f"{m['leader_name']} 급등 직전 패턴과 {m['sim']}% 유사")
-    if m.get("sim3") is not None and m["sim3"] >= 45:
+    if m.get("sim3") is not None and m["sim3"] >= 50 and m.get("ref3_name"):
         factors.append(
             f"3개월 전 {m['ref3_name']}({m['ref3_month']}월 +{m['ref3_pct']:.0f}% 급등) 직전 패턴과 {m['sim3']}% 유사 — {m['ref3_type']}"
         )
-    bb, rsi = m["bb"], m["rsi"]
-    if bb is not None:
-        if bb >= 1.0:
-            factors.append(f"볼린저밴드 상단 돌파 (밴드 내 {bb * 100:.0f}%)")
-        elif bb >= 0.8:
-            factors.append(f"볼린저밴드 상단 돌파 임박 (밴드 내 {bb * 100:.0f}%)")
-        elif bb <= 0.2:
-            factors.append(f"볼린저밴드 하단권 (밴드 내 {bb * 100:.0f}%) — 반등 자리")
-    if m["ema_align"]:
-        factors.append("EMA 5·20·60 정배열 — 단기·중기 추세 상승")
-    elif m["e5"] and m["e20"] and m["e5"] > m["e20"]:
-        factors.append("EMA 5선이 20선 위 — 단기 상승 추세")
-    if m["macd_state"] in ("golden", "cross_up"):
-        factors.append("MACD 골든크로스 — 상승 모멘텀")
-    if rsi is not None:
-        if rsi < 40 and m["rsi_delta"] > 0:
-            factors.append(f"RSI {rsi:.1f} 과매도 구간에서 반등 시작")
-        elif 40 <= rsi < 65:
-            factors.append(f"RSI {rsi:.1f} — 아직 과열 전, 상승 여력 구간")
-        elif rsi < 72:
-            factors.append(f"RSI {rsi:.1f} — 강세지만 과열(78) 이전 구간")
-    if m["near_high"]:
-        factors.append("24시간 고가 부근 — 돌파 시도 구간")
-    if not factors:
-        factors.append(det.get("summary") or "종합 점수 기반 후보")
-    return factors
-
-
-def _rec_headline(det, m):
-    parts = []
-    if m["volx"] >= 1.3:
-        parts.append(f"거래량 {m['volx']:.1f}배 유입")
-    elif m["vm"] >= 1.5:
-        parts.append(f"60분 거래대금 {m['vm']:.1f}배")
-    sim_lines = []
-    if m["sim"] is not None and m["sim"] >= 45:
-        sim_lines.append((m["sim"], f"{m['leader_name']} 급등 직전과 {m['sim']}% 유사"))
-    if m.get("sim3") is not None and m["sim3"] >= 45:
-        sim_lines.append((m["sim3"], f"3개월 전 {m['ref3_name']} {m['ref3_month']}월 +{m['ref3_pct']:.0f}% 급등 전과 {m['sim3']}% 유사"))
-    sim_lines.sort(key=lambda x: -x[0])
-    for _, txt in sim_lines:
-        if len(parts) < 2:
-            parts.append(txt)
-    if len(parts) < 2:
-        bb, rsi = m["bb"], m["rsi"]
-        extra = []
-        if bb is not None and bb >= 1.0:
-            extra.append("볼린저 상단 돌파")
-        elif bb is not None and bb >= 0.85:
-            extra.append("볼린저 상단 돌파 임박")
-        if rsi is not None and rsi < 40 and m["rsi_delta"] > 0:
-            extra.append(f"RSI {rsi:.0f} 과매도 반등")
-        if m["macd_state"] in ("golden", "cross_up"):
-            extra.append("MACD 골든크로스")
-        if m["ema_align"]:
-            extra.append("EMA 정배열")
-        if m["near_high"]:
-            extra.append("24시간 고가 돌파 임박")
-        if rsi is not None and 40 <= rsi < 65:
-            extra.append(f"RSI {rsi:.0f} 상승 여력")
-        for e in extra:
-            if len(parts) >= 2:
-                break
-            if e not in parts:
-                parts.append(e)
-    if not parts:
-        parts.append(det.get("summary") or f"종합 점수 {m['total']}점")
-    return " + ".join(parts[:2])
+    factors.append(
+        f"전일대비 {m['chg24']:+.1f}% · 최근 3시간 {m['gain3'] * 100:+.1f}% · 6시간 {m['gain6'] * 100:+.1f}% — 아직 급등 전 구간"
+    )
+    if m["bb"] is not None:
+        factors.append(
+            f"볼린저 밴드 내 {m['bb'] * 100:.0f}% · 24h 거래대금 {won_short(m['value_24h'])}원 — 유동성·위치 양호"
+        )
+    return factors[:6]
 
 
 def _rec_levels(det, t):
@@ -2167,32 +2385,29 @@ def _rec_levels(det, t):
 def _rec_risk(det, t, m, levels):
     parts = []
     rsi, chg = m["rsi"], m["chg24"]
-    if rsi is not None and rsi >= 70:
-        parts.append(f"RSI {rsi:.0f}로 과열권 — 추격 매수 시 조정 위험")
-    elif rsi is not None and rsi >= 65:
-        parts.append(f"RSI {rsi:.0f}로 과열권(70)에 근접")
-    if chg >= 20:
-        parts.append(f"전일대비 +{chg:.1f}% 급등분 차익실현 매물 주의")
-    elif chg >= 12:
-        parts.append(f"전일대비 +{chg:.1f}% 상승 후 단기 되돌림 가능")
+    if rsi is not None and rsi >= 60:
+        parts.append(f"RSI {rsi:.1f}로 과열 문턱(65)에 가까움")
+    if chg >= 5:
+        parts.append(f"전일대비 +{chg:.1f}% 초기 상승분이 있어 되돌림 주의")
     if det["value_24h"] < 10e8:
         parts.append(f"24h 거래대금 {won_short(det['value_24h'])}원으로 유동성이 얇음")
     if m["e60"] and t["price"] < m["e60"]:
         parts.append("EMA 60선 아래로 중기 추세는 약세")
-    bw_pct = det["indicators"].get("bb_width_pctile")
-    if bw_pct is not None and bw_pct >= 0.85:
-        parts.append("볼린저 밴드 확장으로 변동성이 큼")
-    if det["indicators"].get("macd_hist") is not None and det["indicators"]["macd_hist"] < 0 and not m["hist_rising"]:
+    if m["volx"] < 1.0:
+        parts.append(f"최근 3시간 거래량이 평균의 {m['volx']:.1f}배로 아직 부진 — 거래량 유입 확인 필요")
+    if m.get("bb_pct") is not None and m["bb_pct"] >= 0.85:
+        parts.append("볼린저 밴드가 확장된 상태 — 변동성이 큼")
+    if m["hist"] is not None and m["hist"] < 0 and not m["hist_rising"]:
         parts.append("MACD 히스토그램 음수로 모멘텀 약함")
     if not parts:
-        parts.append("급등 신호가 꺾이면 빠르게 식을 수 있음")
+        parts.append("압축 구간이 꺾이면 신호가 무효화될 수 있음")
     if levels.get("support_price") is not None:
         parts.append(f"참고 지지선 {_won_price(levels['support_price'])} 이탈 시 손절 고려")
     return " · ".join(parts[:3])
 
 
 def build_recommendations(analyzed, ticker):
-    """Rank candidates into TOP 3 surge-expected picks, excluding already-hot/overheated coins."""
+    """오르기 전(선취매) TOP 3, 차선 후보(watch), 제외된 이미 오른 종목 기록을 만든다."""
     rows = []
     pick_map = {}
     for det in analyzed:
@@ -2201,88 +2416,186 @@ def build_recommendations(analyzed, ticker):
         if not t:
             continue
         m = _rec_metrics(det, t)
-        levels = _rec_levels(det, t)
-        factors = _rec_factors(det, m)
-        badge = _rec_badge(m, 0)
+        m["legacy_pick"] = _legacy_pick_score(det, t)
+        m["stage"] = _rec_stage(m)
+        m["reason_tags"] = _rec_tags(det, m)
+        m["headline"] = " · ".join(m["reason_tags"][1:]) or m["reason_tags"][0]
+        base_eligible = sym not in STABLE_SYMBOLS
         rows.append(
             {
                 "det": det,
                 "t": t,
                 "m": m,
-                "levels": levels,
-                "factors": factors,
-                "badge": badge,
-                "eligible": sym not in STABLE_SYMBOLS and not m["is_leader"],
+                "base_eligible": base_eligible,
+                "strict": base_eligible and m["strict_ok"] and not m["is_leader"],
             }
         )
-        pick_map[sym] = {
-            "pick_score": m["pick"],
-            "pick_badge": badge,
+
+    # 이전(v2) 방식 순위 — 무엇이 바뀌었는지 비교·표시용
+    legacy_pool = sorted(
+        [r for r in rows if r["base_eligible"] and not r["m"]["is_leader"]],
+        key=lambda r: -r["m"]["legacy_pick"],
+    )
+    legacy_rank = {r["det"]["symbol"]: i + 1 for i, r in enumerate(legacy_pool)}
+
+    for r in rows:
+        m, det = r["m"], r["det"]
+        pick_map[det["symbol"]] = {
+            "pick_score": m["pre"],
+            "pick_badge": None,
             "recommend_rank": None,
+            "pick_stage": m["stage"],
+            "already_pumped": m["already_pumped"],
+            "reason_tags": m["reason_tags"],
+            "legacy_pick_score": round(m["legacy_pick"], 1),
+            "legacy_rank": legacy_rank.get(det["symbol"]),
+            "tier": None,
         }
 
-    pool = [r for r in rows if r["eligible"]]
-    if len(pool) < 3:
-        pool = [r for r in rows if r["m"]["pick"] > 0]
-    pool.sort(key=lambda r: -r["m"]["pick"])
-    top = pool[:3]
+    def make_item(r, rank, tier):
+        det, t, m = r["det"], r["t"], r["m"]
+        levels = _rec_levels(det, t)
+        factors = _rec_factors(det, m)
+        badge = _rec_badge(m, rank, tier)
+        pm = pick_map[det["symbol"]]
+        pm["recommend_rank"] = rank if tier == "strict" else None
+        pm["pick_badge"] = badge
+        pm["tier"] = tier
+        item = {
+            "rank": rank,
+            "tier": tier,
+            "symbol": det["symbol"],
+            "name": det["name"],
+            "english_name": det["english_name"],
+            "badge": badge,
+            "stage": m["stage"],
+            "pick_score": m["pre"],
+            "already_pumped": bool(m["already_pumped"]),
+            "reason_tags": m["reason_tags"],
+            "price": det["price"],
+            "change_24h": det["change_24h"],
+            "value_short": won_short(det["value_24h"]),
+            "value_24h": det["value_24h"],
+            "rsi": m["rsi"],
+            "rsi_delta": m["rsi_delta"],
+            "bb_percent": m["bb"],
+            "bb_width_pctile": m["bb_pct"],
+            "vol_mult_3h": round(m["volx"], 2),
+            "gain3_pct": round(m["gain3"] * 100.0, 2),
+            "gain6_pct": round(m["gain6"] * 100.0, 2),
+            "headline": m["headline"],
+            "similarity": m["sim"],
+            "pattern_leader_name": m["leader_name"],
+            "pattern_label": (
+                f"{m['leader_name']} 급등 직전과 {m['sim']}% 유사" if (m["sim"] is not None and m["leader_name"]) else None
+            ),
+            "similarity_3m": m.get("sim3"),
+            "pattern_3m_ref": (
+                {
+                    "ref_symbol": m["ref3_symbol"],
+                    "ref_name": m["ref3_name"],
+                    "surge_date": m["ref3_date"],
+                    "surge_month": m["ref3_month"],
+                    "surge_pct": m["ref3_pct"],
+                    "pattern_type": m["ref3_type"],
+                }
+                if m.get("sim3") is not None
+                else None
+            ),
+            "pattern_3m_label": (
+                f"3개월 급등[{m['ref3_name']} {m['ref3_month']}월 +{m['ref3_pct']:.0f}%] {m['sim3']}% 유사"
+                if (m.get("sim3") is not None and m.get("ref3_name"))
+                else None
+            ),
+            "support_price": levels["support_price"],
+            "support_basis": levels["support_basis"],
+            "support_pct": levels["support_pct"],
+            "target_price": levels["target_price"],
+            "target_basis": levels["target_basis"],
+            "target_pct": levels["target_pct"],
+            "risk_note": _rec_risk(det, t, m, levels),
+            "basis": factors[:5],
+            "components": m["components"],
+            "cautions": [
+                "기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 투자 판단과 책임은 본인에게 있습니다.",
+            ],
+        }
+        if tier == "watch":
+            item["tier_reasons"] = r.get("tier_reasons") or m["block_reasons"][:3]
+        return item
+
+    strict_pool = sorted(
+        [r for r in rows if r["strict"]], key=lambda r: (-r["m"]["pre"], -r["m"]["legacy_pick"])
+    )
     recs = []
-    for i, r in enumerate(top):
-        det, t, m, levels = r["det"], r["t"], r["m"], r["levels"]
-        rank = i + 1
-        badge = _rec_badge(m, rank)
-        pick_map[det["symbol"]]["recommend_rank"] = rank
-        pick_map[det["symbol"]]["pick_badge"] = badge
-        recs.append(
+    for i, r in enumerate(strict_pool[:PRE_TOP_N]):
+        recs.append(make_item(r, i + 1, "strict"))
+
+    # 차선 후보: 엄격 조건에 하나 정도 못 미친 종목 — '추격 매수 주의' 라벨을 달아 별도 표시
+    watch_pool = []
+    for r in rows:
+        if r["strict"] or not r["base_eligible"] or r["m"]["is_leader"] or r["m"]["already_pumped"]:
+            continue
+        if r["m"]["near_ok"]:
+            r["tier_reasons"] = r["m"]["block_reasons"][:3] or ["엄격 조건 일부 미달"]
+            watch_pool.append(r)
+    watch_pool.sort(key=lambda r: (-r["m"]["pre"], -r["m"]["legacy_pick"]))
+    watch_items = []
+    for i, r in enumerate(watch_pool[:PRE_WATCH_N]):
+        watch_items.append(make_item(r, i + 1, "watch"))
+
+    # 이전(v2) 점수 상위였지만 이미 올라 제외한 종목 — 왜 빠졌는지 확인용
+    excluded = []
+    pumped_rows = [r for r in rows if r["base_eligible"] and r["m"]["already_pumped"]]
+    pumped_rows.sort(key=lambda r: (legacy_rank.get(r["det"]["symbol"], 999), -r["m"]["legacy_pick"]))
+    for r in pumped_rows[:5]:
+        det, m = r["det"], r["m"]
+        excluded.append(
             {
-                "rank": rank,
                 "symbol": det["symbol"],
                 "name": det["name"],
-                "english_name": det["english_name"],
-                "badge": badge,
-                "pick_score": m["pick"],
                 "price": det["price"],
                 "change_24h": det["change_24h"],
-                "value_short": won_short(det["value_24h"]),
                 "rsi": m["rsi"],
-                "headline": _rec_headline(det, m),
-                "similarity": m["sim"],
-                "pattern_leader_name": m["leader_name"],
-                "pattern_label": (
-                    f"{m['leader_name']} 급등 직전과 {m['sim']}% 유사" if (m["sim"] is not None and m["leader_name"]) else None
-                ),
-                "similarity_3m": m.get("sim3"),
-                "pattern_3m_ref": (
-                    {
-                        "ref_symbol": m["ref3_symbol"],
-                        "ref_name": m["ref3_name"],
-                        "surge_date": m["ref3_date"],
-                        "surge_month": m["ref3_month"],
-                        "surge_pct": m["ref3_pct"],
-                        "pattern_type": m["ref3_type"],
-                    }
-                    if m.get("sim3") is not None
-                    else None
-                ),
-                "pattern_3m_label": (
-                    f"3개월 급등[{m['ref3_name']} {m['ref3_month']}월 +{m['ref3_pct']:.0f}%] {m['sim3']}% 유사"
-                    if (m.get("sim3") is not None and m.get("ref3_name"))
-                    else None
-                ),
-                "support_price": levels["support_price"],
-                "support_basis": levels["support_basis"],
-                "support_pct": levels["support_pct"],
-                "target_price": levels["target_price"],
-                "target_basis": levels["target_basis"],
-                "target_pct": levels["target_pct"],
-                "risk_note": _rec_risk(det, t, m, levels),
-                "basis": r["factors"][:4],
-                "cautions": [
-                    "지지·목표 가격대는 최근 60분봉·일봉 저점/고점과 볼린저밴드에서 뽑은 참고 수치이며 투자 권유가 아닙니다.",
-                ],
+                "bb_percent": m["bb"],
+                "vol_mult_3h": round(m["volx"], 2),
+                "gain3_pct": round(m["gain3"] * 100.0, 2),
+                "gain6_pct": round(m["gain6"] * 100.0, 2),
+                "already_pumped": True,
+                "reasons": m["pump_reasons"][:4],
+                "legacy_pick_score": round(m["legacy_pick"], 1),
+                "legacy_rank": legacy_rank.get(det["symbol"]),
+                "was_legacy_top3": legacy_rank.get(det["symbol"], 99) <= PRE_TOP_N,
             }
         )
-    return recs, pick_map
+
+    shortfall = None
+    if len(recs) < PRE_TOP_N:
+        shortfall = (
+            f"엄격 조건 통과 종목 {len(recs)}개 (추격 매수 방지) — "
+            f"부족한 {PRE_TOP_N - len(recs)}자리는 이미 오른 종목으로 채우지 않았습니다."
+        )
+    rec_meta = {
+        "version": "presurge-v1",
+        "criteria": "전일 -8%~+8% · 3시간 +4.5% 미만 · 6시간 +6.5% 미만 · RSI 65 미만 · BB %B 0.88 미만 · 급등 리더 제외 · 24h 거래대금 5억 이상",
+        "strict_count": len(recs),
+        "strict_target": PRE_TOP_N,
+        "watch_count": len(watch_items),
+        "shortfall_note": shortfall,
+        "excluded_pumped": excluded,
+        "legacy_top3": [
+            {
+                "symbol": r["det"]["symbol"],
+                "name": r["det"]["name"],
+                "legacy_pick_score": round(r["m"]["legacy_pick"], 1),
+                "change_24h": r["det"]["change_24h"],
+                "rsi": r["m"]["rsi"],
+                "already_pumped": r["m"]["already_pumped"],
+            }
+            for r in legacy_pool[:PRE_TOP_N]
+        ],
+    }
+    return recs, watch_items, rec_meta, pick_map
 
 
 # ---------------------------------------------------------------- scan
@@ -2341,6 +2654,17 @@ def select_candidates(ticker, markets):
             sel.append(s)
     for s, _ in by_gain[:TOP_GAINER_N]:
         if s not in sel and len(sel) < CANDIDATE_LIMIT:
+            sel.append(s)
+    # 오르기 전(조용한) 종목을 넓게 훑기 위해 등락률 -8%~+8%의 유동성 종목을 거래대금 순으로 먼저 채운다.
+    quiet = [
+        (s, r)
+        for s, r in by_value
+        if s not in sel and r["value_24h"] >= QUIET_MIN_VALUE and -8.0 <= r["change_24h"] <= 8.0
+    ]
+    for s, _ in quiet:
+        if len(sel) >= CANDIDATE_LIMIT:
+            break
+        if s not in sel:
             sel.append(s)
     for s, _ in by_value:
         if len(sel) >= CANDIDATE_LIMIT:
@@ -2428,6 +2752,10 @@ def analyze_with_candles(sym, t, name, english_name, fng, value_rank, hourly_all
             "vol_mult": rnd(ind["vol_mult"], 2),
             "recent_vol_mult": rnd(ind["recent_vol_mult"], 2),
             "ema_cross_soon": ind["ema_cross_soon"],
+            "ema5_rising": ind["ema5_rising"],
+            "ema20_rising": ind["ema20_rising"],
+            "ema20_slope": rnd(ind["ema20_slope"], 4),
+            "hist_rising2": ind["hist_rising2"],
         },
         "_hourly": hourly,
         "_daily": daily,
@@ -2597,7 +2925,7 @@ def build_scan():
 
     # leader features for on-demand /api/coin/<sym> matching
     cache_set(
-        "leader_feats_v2",
+        LEADER_FEATS_KEY,
         [
             {
                 "symbol": lp["symbol"],
@@ -2660,8 +2988,31 @@ def build_scan():
             p3 = match_3m_for_window(cur_d_win, sym, det["name"], lib3m)
         det["pattern_3m"] = p3
 
-        # public candidate row for /api/load
+        # public candidate row for /api/load (목록에서는 쓰지 않는 시리즈·신호 상세는 빼서 응답을 가볍게 유지)
         sc = det["scores"]
+        pm_public = None
+        if pm is not None:
+            pm_public = {
+                "leader_symbol": pm["leader_symbol"],
+                "leader_name": pm["leader_name"],
+                "leader_gain_24h": pm["leader_gain_24h"],
+                "leader_gain_7d": pm["leader_gain_7d"],
+                "similarity": pm["similarity"],
+                "label": pm["label"],
+            }
+        p3_public = None
+        if p3 is not None:
+            p3_public = {
+                "ref_symbol": p3.get("ref_symbol"),
+                "ref_name": p3.get("ref_name"),
+                "surge_date": p3.get("surge_date"),
+                "surge_date_label": p3.get("surge_date_label"),
+                "surge_month": p3.get("surge_month"),
+                "surge_pct": p3.get("surge_pct"),
+                "surge_days": p3.get("surge_days"),
+                "pattern_type": p3.get("pattern_type"),
+                "similarity": p3.get("similarity"),
+            }
         candidates.append(
             {
                 "symbol": sym,
@@ -2681,25 +3032,29 @@ def build_scan():
                 "macd_state": det["indicators"]["macd_state"],
                 "summary": det["summary"],
                 "is_leader": sym in leader_syms,
-                "pattern_match": pm,
-                "pattern_3m": p3,
+                "pattern_match": pm_public,
+                "pattern_3m": p3_public,
             }
         )
         # cache the full detail so /api/coin/<sym> answers quickly within TTL
         detail_payload = finalize_detail(det, leaders)
-        detail_cache_pairs.append((f"d_v2_{sym}", detail_payload))
+        detail_cache_pairs.append((f"{DETAIL_KEY_PREFIX}{sym}", detail_payload))
 
     candidates.sort(key=lambda c: -c["scores"]["total"])
     for i, c in enumerate(candidates):
         c["rank"] = i + 1
 
-    # ---- surge-expected recommendation TOP 3 (smart-money setup, overheat penalized)
-    recommendations, pick_map = build_recommendations(analyzed, ticker)
+    # ---- 오르기 전(선취매) 추천 TOP 3 + 차선 후보 + 제외된 이미 오른 종목
+    recommendations, watch_recommendations, rec_meta, pick_map = build_recommendations(analyzed, ticker)
     for c in candidates:
         pk = pick_map.get(c["symbol"]) or {}
         c["pick_score"] = pk.get("pick_score")
         c["pick_badge"] = pk.get("pick_badge")
         c["recommend_rank"] = pk.get("recommend_rank")
+        c["pick_stage"] = pk.get("pick_stage")
+        c["already_pumped"] = pk.get("already_pumped")
+        c["reason_tags"] = pk.get("reason_tags")
+        c["tier"] = pk.get("tier")
 
     public_leaders = []
     for lp in leaders:
@@ -2728,6 +3083,8 @@ def build_scan():
         "stale": False,
         "market": market_summary,
         "recommendations": recommendations,
+        "watch_recommendations": watch_recommendations,
+        "rec_meta": rec_meta,
         "leaders": public_leaders,
         "leaders_3m": public_leaders_3m(lib3m),
         "leaders_3m_meta": leaders_3m_meta(lib3m),
@@ -2737,9 +3094,10 @@ def build_scan():
             "leaders": len(public_leaders),
             "leaders_3m": len(public_leaders_3m(lib3m)),
             "recommendations": len(recommendations),
+            "watch_recommendations": len(watch_recommendations),
         },
     }
-    cache_set("scan_v2", payload)
+    cache_set(SCAN_KEY, payload)
     if detail_cache_pairs:
         cache_set_many(detail_cache_pairs)
     return payload
@@ -2790,13 +3148,13 @@ def finalize_detail(det, leaders=None):
 
 def get_scan(force=False):
     if not force:
-        cached, _ = cache_get("scan_v2", SCAN_TTL)
-        if cached and "recommendations" in cached and "leaders_3m" in cached:
+        cached, _ = cache_get(SCAN_KEY, SCAN_TTL)
+        if cached and "recommendations" in cached and "rec_meta" in cached and "leaders_3m" in cached:
             return cached
     try:
         return build_scan()
     except Exception as exc:
-        old, _ = cache_get("scan_v2")
+        old, _ = cache_get(SCAN_KEY)
         if old:
             old = dict(old)
             old["stale"] = True
@@ -2819,6 +3177,8 @@ def get_scan(force=False):
                 "down_ratio": 0,
             },
             "recommendations": [],
+            "watch_recommendations": [],
+            "rec_meta": None,
             "leaders": [],
             "leaders_3m": [],
             "leaders_3m_meta": leaders_3m_meta(None),
@@ -2880,7 +3240,7 @@ def api_coin(symbol):
     if not sym or not sym.isalnum():
         return jsonify({"error": "잘못된 심볼입니다."}), 400
 
-    cached, _ = cache_get(f"d_v2_{sym}", CANDLE_TTL)
+    cached, _ = cache_get(f"{DETAIL_KEY_PREFIX}{sym}", CANDLE_TTL)
     if cached and "pattern_3m" in cached:
         try:
             live_ticker, _ = get_live_ticker()
@@ -2926,7 +3286,7 @@ def api_coin(symbol):
     det["is_leader"] = sym in leader_syms
     if cur_win is not None and sym not in leader_syms:
         best = None
-        leader_feats, _ = cache_get("leader_feats_v2", SCAN_TTL)
+        leader_feats, _ = cache_get(LEADER_FEATS_KEY, SCAN_TTL)
         if leader_feats:
             for lf in leader_feats:
                 if lf["symbol"] == sym:
@@ -2968,7 +3328,7 @@ def api_coin(symbol):
         payload = apply_ticker_overlay(payload, live_ticker)
     except Exception:
         pass
-    cache_set(f"d_v2_{sym}", payload)
+    cache_set(f"{DETAIL_KEY_PREFIX}{sym}", payload)
     return jsonify(payload)
 
 

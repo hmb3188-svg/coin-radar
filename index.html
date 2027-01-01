@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- presurge-v1: 오르기 전(선취매) 추천 -->
 <html lang="ko" data-wide>
 <head>
 <meta charset="utf-8">
@@ -468,7 +469,7 @@
 
   /* ---------- surge recommendations ---------- */
   .rec-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-  .rec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 4px; }
+  .rec-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; padding: 0 4px; }
   .rec-title { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.25; display: flex; align-items: center; gap: 6px; min-width: 0; }
   .rec-title .glyph { width: 22px; height: 22px; color: var(--amber); flex-shrink: 0; }
   .rec-sub { font-size: 12px; color: var(--quiet); white-space: nowrap; flex-shrink: 0; }
@@ -521,6 +522,21 @@
   .rec-basis li { display: flex; gap: 6px; font-size: 13px; line-height: 1.45; }
   .rec-basis .glyph { width: 16px; height: 16px; margin-top: 1px; color: var(--green); flex-shrink: 0; }
   .rec-detail .rec-risk { margin-top: 8px; }
+  .rec-criteria { margin: 0 4px; font-size: 12px; color: var(--quiet); line-height: 1.45; }
+  .rec-stage { font-size: 11.5px; font-weight: 700; padding: 4px 9px; border-radius: 999px; background: var(--fill); color: var(--text); white-space: nowrap; }
+  .rec-stage[data-stage="에너지 응축"] { color: var(--violet); }
+  .rec-stage[data-stage="거래량 유입 초입"] { color: var(--green); }
+  .rec-stage[data-stage="추세 전환 직전"] { color: var(--amber); }
+  .rec-stage[data-stage="급등 전 패턴 닮음"] { color: var(--violet); }
+  .rec-metrics { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--quiet); line-height: 1.4; }
+  .rec-metric b { color: var(--text); font-weight: 700; margin-left: 3px; }
+  .rec-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+  .rec-tag { font-size: 11.5px; font-weight: 600; padding: 4px 8px; border-radius: 8px; background: var(--fill); color: var(--text); line-height: 1.3; }
+  .rec-notice { margin: 0; padding: 10px 12px; border-radius: 12px; background: var(--fill); font-size: 12.5px; color: var(--text); line-height: 1.45; }
+  .rec-watch-head { margin: 6px 4px 0; font-size: 13px; font-weight: 700; color: var(--quiet); line-height: 1.4; }
+  .rec-card.watch { opacity: .9; }
+  .rec-tier-reasons { margin: 0; font-size: 12px; color: var(--amber); line-height: 1.4; }
+  .rec-excluded { margin: 0 4px; font-size: 11.5px; color: var(--quiet); line-height: 1.5; }
 
   /* ---------- detail sheet ---------- */
   .sheet-backdrop {
@@ -780,7 +796,7 @@
     </div>
   </section>
 
-  <section class="rec-section" id="recSection" aria-label="오늘의 급등 예상 추천 TOP 3"></section>
+  <section class="rec-section" id="recSection" aria-label="오르기 전 급등 예상 TOP 3"></section>
 
   <section class="controls" aria-label="검색과 필터">
     <div class="search-wrap">
@@ -814,7 +830,7 @@
   "use strict";
 
   var TABS = [
-    { id: "rec", label: "급등 추천 TOP" },
+    { id: "rec", label: "오르기 전 추천" },
     { id: "top", label: "종합 급등 TOP" },
     { id: "volume", label: "거래량 폭발" },
     { id: "momentum", label: "보조지표 반등" },
@@ -946,9 +962,9 @@
     var topRec = recs.length ? recs[0] : null;
     var top = cands.length ? cands[0] : null;
     if (topRec) {
-      $("heroTitle").innerHTML = '<span class="sub">오늘의 급등 추천 1순위</span>' + esc(topRec.name) + " · " + esc(topRec.symbol);
+      $("heroTitle").innerHTML = '<span class="sub">오르기 전 추천 1순위</span>' + esc(topRec.name) + " · " + esc(topRec.symbol);
       $("heroScore").innerHTML = Math.round(topRec.pick_score) + '<span class="u">점</span>';
-      $("heroSub").textContent = topRec.badge + " · " + topRec.headline;
+      $("heroSub").textContent = (topRec.stage ? topRec.stage + " · " : "") + topRec.badge + " · " + topRec.headline;
       $("heroLead").setAttribute("data-sym", topRec.symbol);
     } else if (top) {
       $("heroTitle").innerHTML = '<span class="sub">지금 1위 급등 후보</span>' + esc(top.name) + " · " + esc(top.symbol);
@@ -974,21 +990,41 @@
     return Math.round(v).toLocaleString("ko-KR");
   }
 
-  /* ---------------- surge recommendations (TOP 3) ---------------- */
+  /* ---------------- 오르기 전(선취매) 추천 TOP 3 ---------------- */
   function recFor(sym) {
     var rs = (stateData && stateData.recommendations) || [];
     for (var i = 0; i < rs.length; i++) if (rs[i].symbol === sym) return rs[i];
     return null;
   }
   function recBadgeHtml(r) {
-    return '<span class="rec-badge' + (r.badge === "강력 추천" ? " strong" : "") + '" data-badge="' + esc(r.badge) + '">' + esc(r.badge) + '</span>';
+    var strong = r.badge === "선취매 유력";
+    return '<span class="rec-badge' + (strong ? " strong" : "") + '" data-badge="' + esc(r.badge) + '">' + esc(r.badge) + '</span>';
+  }
+  function recStageHtml(r) {
+    if (!r.stage) return "";
+    return '<span class="rec-stage" data-stage="' + esc(r.stage) + '">' + esc(r.stage) + '</span>';
+  }
+  function recMetricsHtml(r) {
+    var parts = [];
+    if (r.rsi != null) parts.push('<span class="rec-metric">RSI<b>' + Number(r.rsi).toFixed(1) + '</b></span>');
+    if (r.vol_mult_3h != null) parts.push('<span class="rec-metric">거래량<b>' + Number(r.vol_mult_3h).toFixed(1) + '배</b></span>');
+    if (r.bb_percent != null) parts.push('<span class="rec-metric">BB<b>' + Math.round(r.bb_percent * 100) + '%</b></span>');
+    if (r.gain3_pct != null) parts.push('<span class="rec-metric">3시간<b>' + fmtSigned(r.gain3_pct, 1) + '%</b></span>');
+    if (r.gain6_pct != null) parts.push('<span class="rec-metric">6시간<b>' + fmtSigned(r.gain6_pct, 1) + '%</b></span>');
+    if (!parts.length) return "";
+    return '<div class="rec-metrics">' + parts.join("") + '</div>';
+  }
+  function recTagsHtml(r) {
+    var tags = r.reason_tags || [];
+    if (!tags.length) return "";
+    return '<div class="rec-tags">' + tags.map(function (t) { return '<span class="rec-tag">' + esc(t) + '</span>'; }).join("") + '</div>';
   }
   function recSimHtml(r) {
     if (!r.pattern_label) return "";
     return '<div class="rec-sim"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg><span>닮은 급등주 · <b>' + esc(r.pattern_label) + '</b></span></div>';
   }
   function recSim3Html(r) {
-    if (!r.pattern_3m_label || r.similarity_3m == null || r.similarity_3m < 45) return "";
+    if (!r.pattern_3m_label || r.similarity_3m == null || r.similarity_3m < 48) return "";
     return '<div class="rec-sim three"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg><span>과거 3개월 사례 · <b>' + esc(r.pattern_3m_label) + '</b></span></div>';
   }
   function recLevelsHtml(r) {
@@ -1000,12 +1036,17 @@
       lv("참고 목표선", r.target_price, r.target_basis, r.target_pct) + '</div>';
   }
   function recCardHtml(r) {
-    return '<div class="rec-card rank' + r.rank + '" role="button" tabindex="0" data-rec-sym="' + esc(r.symbol) + '" aria-label="' + r.rank + '위 ' + esc(r.name) + ' ' + esc(r.badge) + ' — 상세 분석 보기">' +
-      '<div class="rec-top"><span class="rec-rank">' + r.rank + '</span>' + recBadgeHtml(r) +
+    var tierReasons = (r.tier === "watch" && r.tier_reasons && r.tier_reasons.length)
+      ? '<p class="rec-tier-reasons">미달 사유: ' + esc(r.tier_reasons.join(" · ")) + '</p>' : "";
+    return '<div class="rec-card rank' + r.rank + (r.tier === "watch" ? " watch" : "") + '" role="button" tabindex="0" data-rec-sym="' + esc(r.symbol) + '" aria-label="' + r.rank + '위 ' + esc(r.name) + ' ' + esc(r.badge) + ' — 상세 분석 보기">' +
+      '<div class="rec-top"><span class="rec-rank">' + r.rank + '</span>' + recBadgeHtml(r) + recStageHtml(r) +
         '<span class="rec-pick"><b>' + Number(r.pick_score).toFixed(1) + '</b>점</span></div>' +
       '<div class="rec-name-row"><span class="rec-name">' + esc(r.name) + ' <span class="coin-sym">' + esc(r.symbol) + '</span></span></div>' +
       '<div class="rec-price-row"><span class="rec-price">' + fmtPrice(r.price) + '</span><span class="change ' + chgCls(r.change_24h) + '">' + fmtChg(r.change_24h) + ' (전일대비)</span></div>' +
+      recMetricsHtml(r) +
+      recTagsHtml(r) +
       '<p class="rec-headline">' + esc(r.headline) + '</p>' +
+      tierReasons +
       recSimHtml(r) +
       recSim3Html(r) +
       recLevelsHtml(r) +
@@ -1016,18 +1057,43 @@
     var el = $("recSection");
     if (!el) return;
     var recs = (stateData && stateData.recommendations) || [];
-    var head = '<div class="rec-head"><h2 class="rec-title"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>오늘의 급등 예상 추천 TOP 3</h2>' +
-      '<span class="rec-sub">' + (stateData && stateData.updated_label ? esc(stateData.updated_label) + " 기준" : "") + '</span></div>';
+    var watch = (stateData && stateData.watch_recommendations) || [];
+    var meta = (stateData && stateData.rec_meta) || {};
+    var stamp = stateData && stateData.updated_label ? esc(stateData.updated_label) + " 기준" : "";
+    var head = '<div class="rec-head"><h2 class="rec-title"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>오르기 전 급등 예상 TOP 3</h2>' +
+      '<span class="rec-sub">' + stamp + '</span></div>' +
+      '<p class="rec-criteria">전일 +8% 미만 · 과열 전 매집/압축 구간 필터 — 이미 오른 종목은 제외</p>';
     if (!stateData) {
-      el.innerHTML = head + '<div class="card"><div class="sheet-loading"><span class="spinner"></span>급등 예상 추천을 계산하는 중…</div></div>';
+      el.innerHTML = head + '<div class="card"><div class="sheet-loading"><span class="spinner"></span>오르기 전 추천을 계산하는 중…</div></div>';
       return;
     }
+    var html = head;
     if (!recs.length) {
-      el.innerHTML = head + '<div class="card"><div class="empty">지금은 급등 초입 조건을 충족하는 추천 종목이 없습니다. 잠시 후 실시간 재스캔해 보세요.</div></div>';
-      return;
+      html += '<div class="card"><div class="empty">' +
+        esc(meta.shortfall_note || "지금은 엄격 조건(전일 +8% 미만 · RSI 65 미만 · 과열 전 구간)을 통과한 종목이 없습니다. 이미 오른 종목으로 채우지 않았습니다.") +
+        ' 잠시 후 실시간 재스캔해 보세요.</div></div>';
+    } else {
+      if (recs.length < 3) {
+        html += '<p class="rec-notice">' + esc(meta.shortfall_note || ("엄격 조건 통과 종목 " + recs.length + "개 (추격 매수 방지)")) + '</p>';
+      }
+      html += '<div class="rec-list">' + recs.map(recCardHtml).join("") + '</div>';
     }
-    el.innerHTML = head + '<div class="rec-list">' + recs.map(recCardHtml).join("") + '</div>' +
-      '<p class="rec-foot">급등 초입·돌파·패턴 유사·바닥 반등 후보를 추천 점수 순으로 고른 참고 목록입니다. 추천 점수에는 60분봉 단기 유사패턴과 최근 3개월 일봉 급등 사례 유사도가 함께 반영됩니다. 이미 급등한 종목(RSI 78 이상·단기 폭등 직후·최근 급등 기준 종목)은 과열 감점으로 제외했습니다. 지지·목표 가격대는 최근 60분봉·일봉과 볼린저밴드 기반 참고용이며 투자 권유가 아닙니다.</p>';
+    if (watch.length) {
+      html += '<h3 class="rec-watch-head">차선 후보 · 엄격 조건 일부 미달 (추격 매수 주의)</h3>' +
+        '<div class="rec-list">' + watch.map(recCardHtml).join("") + '</div>';
+    }
+    var excl = meta.excluded_pumped || [];
+    if (excl.length) {
+      var exTxt = excl.slice(0, 3).map(function (x) {
+        var bits = [fmtSigned(x.change_24h, 1) + "%"];
+        if (x.rsi != null) bits.push("RSI " + Number(x.rsi).toFixed(0));
+        if (x.bb_percent != null) bits.push("BB " + Math.round(x.bb_percent * 100) + "%");
+        return esc(x.name) + " (" + bits.join("·") + ")";
+      }).join(" · ");
+      html += '<p class="rec-excluded">추격 매수 방지로 제외한 이미 오른 종목: ' + exTxt + '</p>';
+    }
+    html += '<p class="rec-foot">전일 등락률 -8%~+8%, 최근 3시간 +4.5% 미만·6시간 +6.5% 미만, RSI 65 미만, 볼린저 밴드 내 88% 미만, 최근 급등 기준 종목 제외, 24h 거래대금 5억 원 이상을 통과한 종목 중 변동성 압축(볼린저 스퀴즈)·조용한 거래량 유입·추세 전환 직전 신호·과거 급등 직전 패턴 유사도가 높은 순서로 고른 참고 목록입니다. 이미 오른 종목은 점수를 낮추거나 제외했고, 통과 종목이 3개보다 적어도 억지로 채우지 않습니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 지지·목표 가격대는 최근 60분봉·일봉과 볼린저밴드 기반 참고용이며 투자 권유가 아닙니다.</p>';
+    el.innerHTML = html;
   }
 
   /* ---------------- chips ---------------- */
@@ -1097,7 +1163,9 @@
     var badge = "";
     if (mode === "rec" && c.recommend_rank) {
       badge = '<div class="pattern-badge hot"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>' +
-        "<span>급등 예상 추천 " + c.recommend_rank + "위 · " + esc(c.pick_badge || "") + " · 추천 점수 <b>" + Number(c.pick_score).toFixed(1) + "</b></span></div>";
+        "<span>오르기 전 추천 " + c.recommend_rank + "위" + (c.pick_stage ? " · " + esc(c.pick_stage) : "") + " · " + esc(c.pick_badge || "") + " · 선취매 점수 <b>" + Number(c.pick_score).toFixed(1) + "</b></span></div>";
+    } else if (mode === "rec" && c.already_pumped) {
+      badge = '<div class="pattern-badge"><span>이미 상승·과열 구간 — 오르기 전 TOP 3 제외</span></div>';
     } else if (leader) {
       badge = '<div class="pattern-badge leader"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>' +
         "<span>최근 급등 기준 종목" + (leader.gain_7d != null && leader.kind === "7d" ? " · 최근 7일 +" + leader.gain_7d.toFixed(1) + "%" : " · " + esc(leader.label || "")) + "</span></div>";
@@ -1109,7 +1177,7 @@
       badge += '<div class="pattern-badge three"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg>' + p3BadgeHtml(p3) + '</div>';
     }
     var subScore = "";
-    if (mode === "rec") subScore = c.pick_score != null ? "추천 점수 " + Number(c.pick_score).toFixed(1) : "";
+    if (mode === "rec") subScore = c.pick_score != null ? "선취매 점수 " + Number(c.pick_score).toFixed(1) : "";
     else if (mode === "volume") subScore = "거래량 점수 " + c.scores.volume + "/30";
     else if (mode === "momentum") subScore = "모멘텀 점수 " + c.scores.momentum + "/25";
     else if (mode === "pattern" && pm) subScore = "패턴 유사도 " + pm.similarity + "%";
@@ -1123,7 +1191,7 @@
       '<div class="row-body">' +
         '<div class="row-line1"><span class="coin-name">' + esc(c.name) + '</span><span class="coin-sym">' + esc(c.symbol) + "</span></div>" +
         '<div class="row-line2"><span class="price">' + fmtPrice(c.price) + '</span><span class="change ' + chgCls(c.change_24h) + '">' + fmtChg(c.change_24h) + "</span></div>" +
-        '<div class="row-summary">' + esc(summary) + (mode === "rec" ? "" : subScore ? " · " + esc(subScore) : "") + "</div>" +
+        '<div class="row-summary">' + esc(summary) + (mode === "rec" ? (c.pick_stage ? " · " + esc(c.pick_stage) : "") : subScore ? " · " + esc(subScore) : "") + "</div>" +
         badge +
       "</div>" +
       '<div class="row-side">' +
@@ -1259,7 +1327,7 @@
     var html = "";
     if (activeTab === "rec") {
       var recRows = sortedCandidates("rec").map(function (c, i) { return rowHtml(c, "rec", i + 1); }).join("");
-      html += rowsCardHtml("급등 추천 TOP", "급등 초입·돌파·패턴 유사·바닥 반등 추천 점수 순 (과열 종목은 감점)", recRows, "후보가 없습니다.");
+      html += rowsCardHtml("오르기 전 추천 후보", "선취매 점수 순 · 이미 오른 종목은 제외·감점", recRows, "후보가 없습니다.");
     } else if (activeTab === "top") {
       html += rowsCardHtml("종합 급등 TOP", "거래량·관심도·추세·모멘텀 100점 종합 점수 순", sortedCandidates("top").map(function (c) { return rowHtml(c, "top"); }).join(""), "후보가 없습니다.");
     } else if (activeTab === "volume") {
@@ -1513,11 +1581,13 @@
     var rc = recFor(d.symbol);
     if (rc) {
       html += '<section class="card rec-detail">' +
-        '<div class="card-head" style="padding:0 0 8px"><h2 class="card-title">추천 근거 및 참고 가격대</h2>' +
-        '<span class="card-sub">오늘의 급등 예상 추천 TOP 3 · ' + rc.rank + '위</span></div>' +
-        '<div class="rec-detail-top"><span class="rec-rank">' + rc.rank + '</span>' + recBadgeHtml(rc) +
-          '<span class="rec-detail-score">추천 점수<b>' + Number(rc.pick_score).toFixed(1) + '</b></span></div>' +
-        '<p class="rec-headline">' + esc(rc.headline) + '</p>' +
+        '<div class="card-head" style="padding:0 0 8px"><h2 class="card-title">오르기 전 추천 근거 및 참고 가격대</h2>' +
+        '<span class="card-sub">오르기 전 급등 예상 TOP 3 · ' + rc.rank + '위</span></div>' +
+        '<div class="rec-detail-top"><span class="rec-rank">' + rc.rank + '</span>' + recBadgeHtml(rc) + recStageHtml(rc) +
+          '<span class="rec-detail-score">선취매 점수<b>' + Number(rc.pick_score).toFixed(1) + '</b></span></div>' +
+        '<div style="margin-top:6px">' + recMetricsHtml(rc) + '</div>' +
+        '<div style="margin-top:6px">' + recTagsHtml(rc) + '</div>' +
+        '<p class="rec-headline" style="margin-top:8px">' + esc(rc.headline) + '</p>' +
         '<div style="margin-top:6px">' + recSimHtml(rc) + recSim3Html(rc) + '</div>' +
         '<div style="margin-top:8px">' + recLevelsHtml(rc) + '</div>' +
         '<ul class="rec-basis">' + (rc.basis || []).map(function (b) {
@@ -1762,6 +1832,7 @@
     }
     (stateData.candidates || []).forEach(patchPriceRow);
     (stateData.recommendations || []).forEach(patchPriceRow);
+    (stateData.watch_recommendations || []).forEach(patchPriceRow);
     (stateData.leaders || []).forEach(patchPriceRow);
     if (searchResults) searchResults.forEach(patchPriceRow);
     Object.keys(detailCache).forEach(function (sym) { patchPriceRow(detailCache[sym].data); });

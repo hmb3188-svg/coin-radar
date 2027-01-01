@@ -1279,6 +1279,7 @@
   function sortedCandidates(mode) {
     var c = ((stateData && stateData.candidates) || []).slice();
     if (mode === "rec") {
+      c = c.filter(function (x) { return !x.already_pumped && !(x.change_24h < -8); });
       c.sort(function (a, b) {
         var pa = a.pick_score != null ? a.pick_score : -1, pb = b.pick_score != null ? b.pick_score : -1;
         return pb - pa || b.scores.total - a.scores.total;

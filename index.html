@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- presurge-v1: 오르기 전(선취매) 추천 -->
+<!-- integrated-v1: 4대 조건 통합 추론 추천 -->
 <html lang="ko" data-wide>
 <head>
 <meta charset="utf-8">
@@ -554,6 +554,28 @@
   .sw-banner-k { font-size: 13.5px; font-weight: 800; color: var(--text); }
   .sw-banner-v { font-size: 12.5px; color: var(--quiet); line-height: 1.45; }
 
+
+  /* ---------- integrated inference (4축 동시 충족) ---------- */
+  .rec-badge.strong { background: var(--key); color: var(--on-key); }
+  .rec-card.conf4 { box-shadow: inset 0 0 0 1.5px var(--green); }
+  .rec-card.rank1.conf4 { box-shadow: inset 0 0 0 1.5px var(--amber); }
+  .rec-pick .pk-l { font-size: 11px; color: var(--quiet); font-weight: 600; }
+  .rec-val { font-size: 11.5px; color: var(--quiet); }
+  .pillars { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
+  .pillar { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 7px 3px 6px; border-radius: 11px; background: var(--fill); min-width: 0; }
+  .pillar .pl { font-size: 10.5px; font-weight: 700; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; line-height: 1.2; }
+  .pillar .ps { font-size: 13px; font-weight: 800; color: var(--quiet); letter-spacing: -0.01em; line-height: 1.15; }
+  .pillar .pm { font-size: 10px; font-weight: 600; color: var(--faint); margin-left: 1px; }
+  .pillar.ok { background: var(--card); box-shadow: inset 0 0 0 1.5px var(--green); }
+  .pillar.ok .pl, .pillar.ok .ps { color: var(--green); }
+  .rec-infer { border-radius: 13px; background: var(--fill); padding: 9px 11px 10px; display: flex; flex-direction: column; gap: 7px; }
+  .rec-infer .inf-row { display: flex; flex-direction: column; gap: 2px; }
+  .rec-infer .k { font-size: 11px; font-weight: 800; color: var(--quiet); letter-spacing: .01em; }
+  .rec-infer .k.warn { color: var(--amber); }
+  .rec-infer .why { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--text); font-weight: 500; }
+  .rec-infer .caution { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--text); }
+  .rec-card.watch .rec-infer { display: none; }
+
   /* ---------- detail sheet ---------- */
   .sheet-backdrop {
     position: fixed;
@@ -812,7 +834,7 @@
     </div>
   </section>
 
-  <section class="rec-section" id="recSection" aria-label="오르기 전 급등 예상 TOP 3"></section>
+  <section class="rec-section" id="recSection" aria-label="4대 조건 통합 추론 추천"></section>
 
   <section class="controls" aria-label="검색과 필터">
     <div class="search-wrap">
@@ -846,7 +868,7 @@
   "use strict";
 
   var TABS = [
-    { id: "rec", label: "오르기 전 추천" },
+    { id: "rec", label: "통합 추론 추천" },
     { id: "sideways", label: "횡보 매집" },
     { id: "mabase", label: "바닥 이평수렴" },
     { id: "top", label: "종합 급등 TOP" },
@@ -980,9 +1002,10 @@
     var topRec = recs.length ? recs[0] : null;
     var top = cands.length ? cands[0] : null;
     if (topRec) {
-      $("heroTitle").innerHTML = '<span class="sub">오르기 전 추천 1순위</span>' + esc(topRec.name) + " · " + esc(topRec.symbol);
-      $("heroScore").innerHTML = Math.round(topRec.pick_score) + '<span class="u">점</span>';
-      $("heroSub").textContent = (topRec.stage ? topRec.stage + " · " : "") + topRec.badge + " · " + topRec.headline;
+      var topScore = topRec.int_score != null ? topRec.int_score : topRec.pick_score;
+      $("heroTitle").innerHTML = '<span class="sub">통합 추론 1순위</span>' + esc(topRec.name) + " · " + esc(topRec.symbol);
+      $("heroScore").innerHTML = Math.round(topScore) + '<span class="u">점</span>';
+      $("heroSub").textContent = topRec.badge + " · " + topRec.summary_line;
       $("heroLead").setAttribute("data-sym", topRec.symbol);
     } else if (top) {
       $("heroTitle").innerHTML = '<span class="sub">지금 1위 급등 후보</span>' + esc(top.name) + " · " + esc(top.symbol);
@@ -1053,64 +1076,72 @@
     return '<div class="rec-levels">' + lv("참고 지지선", r.support_price, r.support_basis, r.support_pct) +
       lv("참고 목표선", r.target_price, r.target_basis, r.target_pct) + '</div>';
   }
+  function pillarChipsHtml(r) {
+    var ps = r.pillars || [];
+    if (!ps.length) return "";
+    return '<div class="pillars">' + ps.map(function (p) {
+      return '<span class="pillar' + (p.ok ? " ok" : "") + '">' +
+        '<span class="pl">' + (p.ok ? "\u2713 " : "\u25cb ") + esc(p.l) + '</span>' +
+        '<span class="ps">' + Number(p.s).toFixed(1) + '<span class="pm">/' + p.m + '</span></span></span>';
+    }).join("") + '</div>';
+  }
+  function recInferHtml(r) {
+    if (!r.summary_line) return "";
+    return '<div class="rec-infer">' +
+      '<div class="inf-row"><span class="k">왜 뽑혔나</span><p class="why">' + esc(r.summary_line) + '</p></div>' +
+      (r.risk_note ? '<div class="inf-row"><span class="k warn">주의 포인트</span><p class="caution">' + esc(r.risk_note) + '</p></div>' : "") +
+    '</div>';
+  }
   function recCardHtml(r) {
-    var tierReasons = (r.tier === "watch" && r.tier_reasons && r.tier_reasons.length)
-      ? '<p class="rec-tier-reasons">미달 사유: ' + esc(r.tier_reasons.join(" · ")) + '</p>' : "";
-    return '<div class="rec-card rank' + r.rank + (r.tier === "watch" ? " watch" : "") + '" role="button" tabindex="0" data-rec-sym="' + esc(r.symbol) + '" aria-label="' + r.rank + '위 ' + esc(r.name) + ' ' + esc(r.badge) + ' — 상세 분석 보기">' +
-      '<div class="rec-top"><span class="rec-rank">' + r.rank + '</span>' + recBadgeHtml(r) + recStageHtml(r) +
-        '<span class="rec-pick"><b>' + Number(r.pick_score).toFixed(1) + '</b>점</span></div>' +
+    var m = r.matched != null ? r.matched : 0;
+    var badgeCls = "rec-badge" + (m >= 3 ? " strong" : "");
+    return '<div class="rec-card rank' + r.rank + (m >= 4 ? " conf4" : "") + '" role="button" tabindex="0" data-rec-sym="' + esc(r.symbol) + '" aria-label="' + r.rank + '위 ' + esc(r.name) + ' ' + esc(r.badge || "") + ' — 상세 분석 보기">' +
+      '<div class="rec-top"><span class="rec-rank">' + r.rank + '</span>' +
+        '<span class="' + badgeCls + '" data-badge="' + esc(r.badge || "") + '">' + esc(r.badge || "") + '</span>' +
+        (r.stage ? '<span class="rec-stage">' + esc(r.stage) + '</span>' : "") +
+        '<span class="rec-pick"><span class="pk-l">통합 점수</span><b>' + Number(r.int_score).toFixed(1) + '</b></span></div>' +
       '<div class="rec-name-row"><span class="rec-name">' + esc(r.name) + ' <span class="coin-sym">' + esc(r.symbol) + '</span></span></div>' +
-      '<div class="rec-price-row"><span class="rec-price">' + fmtPrice(r.price) + '</span><span class="change ' + chgCls(r.change_24h) + '">' + fmtChg(r.change_24h) + ' (전일대비)</span></div>' +
-      recMetricsHtml(r) +
-      recTagsHtml(r) +
-      '<p class="rec-headline">' + esc(r.headline) + '</p>' +
-      tierReasons +
-      recSimHtml(r) +
-      recSim3Html(r) +
+      '<div class="rec-price-row"><span class="rec-price">' + fmtPrice(r.price) + '</span><span class="change ' + chgCls(r.change_24h) + '">' + fmtChg(r.change_24h) + ' (전일대비)</span>' +
+        (r.value_short ? '<span class="rec-val">거래대금 ' + esc(r.value_short) + '원</span>' : "") + '</div>' +
+      pillarChipsHtml(r) +
+      recInferHtml(r) +
       recLevelsHtml(r) +
-      '<p class="rec-risk"><svg class="glyph" aria-hidden="true"><use href="#glyph-alert-circle"></use></svg><span>' + esc(r.risk_note || "") + '</span></p>' +
     '</div>';
   }
   function renderRecommendations() {
     var el = $("recSection");
     if (!el) return;
     var recs = (stateData && stateData.recommendations) || [];
-    var watch = (stateData && stateData.watch_recommendations) || [];
-    var meta = (stateData && stateData.rec_meta) || {};
+    var meta = (stateData && (stateData.inference_meta || stateData.rec_meta)) || {};
+    var rmeta = (stateData && stateData.rec_meta) || {};
     var stamp = stateData && stateData.updated_label ? esc(stateData.updated_label) + " 기준" : "";
-    var head = '<div class="rec-head"><h2 class="rec-title"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>오르기 전 급등 예상 TOP 3</h2>' +
+    var head = '<div class="rec-head"><h2 class="rec-title"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>통합 추론 추천 TOP ' + (rmeta.target || 5) + '</h2>' +
       '<span class="rec-sub">' + stamp + '</span></div>' +
-      '<p class="rec-criteria">전일 +8% 미만 · 과열 전 매집/압축 구간 필터 — 이미 오른 종목은 제외</p>';
+      '<p class="rec-criteria">일봉 바닥 이평수렴(30) · 60분봉 BB 압축(30) · 횡보 매집(20) · 패턴·수급(20) + 동시 충족 가점(3개 +5 · 4개 +10) — 급등 완료·과열 제외</p>';
     if (!stateData) {
-      el.innerHTML = head + '<div class="card"><div class="sheet-loading"><span class="spinner"></span>오르기 전 추천을 계산하는 중…</div></div>';
+      el.innerHTML = head + '<div class="card"><div class="sheet-loading"><span class="spinner"></span>통합 추론 추천을 계산하는 중…</div></div>';
       return;
     }
     var html = head;
+    if (recs.length) {
+      var dist = meta.matched_dist || {};
+      var distTxt = [4, 3, 2, 1, 0].map(function (k) { return k + "개 축 " + (dist[String(k)] || 0) + "종목"; }).join(" · ");
+      html += '<p class="rec-notice"><b>' + esc((meta.as_of_label || stateData.updated_label || "") + " 기준") + '</b> · 3개 축 이상 동시 충족 ' + ((dist["4"] || 0) + (dist["3"] || 0)) + '종목 (4축 ' + (dist["4"] || 0) + ' · 3축 ' + (dist["3"] || 0) + ' · 2축 ' + (dist["2"] || 0) + ') — ' + esc(distTxt) + '</p>';
+    }
     if (!recs.length) {
-      html += '<div class="card"><div class="empty">' +
-        esc(meta.shortfall_note || "지금은 엄격 조건(전일 +8% 미만 · RSI 65 미만 · 과열 전 구간)을 통과한 종목이 없습니다. 이미 오른 종목으로 채우지 않았습니다.") +
-        ' 잠시 후 실시간 재스캔해 보세요.</div></div>';
+      html += '<div class="card"><div class="empty">' + esc(rmeta.shortfall_note || "지금은 통합 추론 조건을 통과한 종목이 없습니다. 잠시 후 실시간 재스캔해 보세요.") + '</div></div>';
     } else {
-      if (recs.length < 3) {
-        html += '<p class="rec-notice">' + esc(meta.shortfall_note || ("엄격 조건 통과 종목 " + recs.length + "개 (추격 매수 방지)")) + '</p>';
-      }
       html += '<div class="rec-list">' + recs.map(recCardHtml).join("") + '</div>';
     }
-    if (watch.length) {
-      html += '<h3 class="rec-watch-head">차선 후보 · 엄격 조건 일부 미달 (추격 매수 주의)</h3>' +
-        '<div class="rec-list">' + watch.map(recCardHtml).join("") + '</div>';
-    }
-    var excl = meta.excluded_pumped || [];
+    var excl = meta.excluded_overheated || [];
     if (excl.length) {
       var exTxt = excl.slice(0, 3).map(function (x) {
-        var bits = [fmtSigned(x.change_24h, 1) + "%"];
-        if (x.rsi != null) bits.push("RSI " + Number(x.rsi).toFixed(0));
-        if (x.bb_percent != null) bits.push("BB " + Math.round(x.bb_percent * 100) + "%");
-        return esc(x.name) + " (" + bits.join("·") + ")";
+        var why = (x.reasons && x.reasons.length) ? x.reasons[0] : fmtSigned(x.change_24h, 1) + "%";
+        return esc(x.name) + " (" + esc(why) + ")";
       }).join(" · ");
-      html += '<p class="rec-excluded">추격 매수 방지로 제외한 이미 오른 종목: ' + exTxt + '</p>';
+      html += '<p class="rec-excluded">추격 매수 방지로 제외한 급등·과열 종목: ' + exTxt + '</p>';
     }
-    html += '<p class="rec-foot">전일 등락률 -8%~+8%, 최근 3시간 +4.5% 미만·6시간 +6.5% 미만, RSI 65 미만, 볼린저 밴드 내 88% 미만, 최근 급등 기준 종목 제외, 24h 거래대금 5억 원 이상을 통과한 종목 중 변동성 압축(볼린저 스퀴즈)·조용한 거래량 유입·추세 전환 직전 신호·과거 급등 직전 패턴 유사도가 높은 순서로 고른 참고 목록입니다. 이미 오른 종목은 점수를 낮추거나 제외했고, 통과 종목이 3개보다 적어도 억지로 채우지 않습니다. 횡보 박스권 매집 종목과 바닥 이평수렴(7·14·30일선) 종목에는 각각 최대 6점을 더해 자연스럽게 경쟁하도록 했습니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 지지·목표 가격대는 최근 60분봉·일봉과 볼린저밴드 기반 참고용이며 투자 권유가 아닙니다.</p>';
+    html += '<p class="rec-foot">4개 축(일봉 바닥 이평수렴 30점 · 60분봉 볼린저 밴드 압축·전환 30점 · 횡보 박스권 매집 20점 · 유사패턴·수급 20점)을 합산하고 3개 축 동시 충족 +5점, 4개 축 모두 충족 +10점을 더합니다(100점 상한). 전일대비 +8% 초과·-8% 미만, 최근 3시간 +4.5% 이상·6시간 +6.5% 이상, RSI 65 이상, 볼린저 밴드 내 88% 이상, 최근 급등 리더, 스테이블코인, 24h 거래대금 3억 원 미만은 제외합니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 지지·목표 가격대는 최근 60분봉·일봉과 볼린저밴드 기반 참고용이며 투자 권유가 아닙니다.</p>';
     var swPicks = (stateData && stateData.sideways_picks) || [];
     if (swPicks.length) {
       var swPrev = swPicks.slice(0, 3).map(function (x) {
@@ -1284,9 +1315,9 @@
     var badge = "";
     if (mode === "rec" && c.recommend_rank) {
       badge = '<div class="pattern-badge hot"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>' +
-        "<span>오르기 전 추천 " + c.recommend_rank + "위" + (c.pick_stage ? " · " + esc(c.pick_stage) : "") + " · " + esc(c.pick_badge || "") + " · 선취매 점수 <b>" + Number(c.pick_score).toFixed(1) + "</b></span></div>";
+        "<span>통합 추천 " + c.recommend_rank + "위" + (c.pick_stage ? " · " + esc(c.pick_stage) : "") + " · " + esc(c.pick_badge || "") + " · 통합 점수 <b>" + Number(c.pick_score).toFixed(1) + "</b></span></div>";
     } else if (mode === "rec" && c.already_pumped) {
-      badge = '<div class="pattern-badge"><span>이미 상승·과열 구간 — 오르기 전 TOP 3 제외</span></div>';
+      badge = '<div class="pattern-badge"><span>급등·과열 구간 — 통합 추천 제외</span></div>';
     } else if (leader) {
       badge = '<div class="pattern-badge leader"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>' +
         "<span>최근 급등 기준 종목" + (leader.gain_7d != null && leader.kind === "7d" ? " · 최근 7일 +" + leader.gain_7d.toFixed(1) + "%" : " · " + esc(leader.label || "")) + "</span></div>";
@@ -1298,7 +1329,7 @@
       badge += '<div class="pattern-badge three"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg>' + p3BadgeHtml(p3) + '</div>';
     }
     var subScore = "";
-    if (mode === "rec") subScore = c.pick_score != null ? "선취매 점수 " + Number(c.pick_score).toFixed(1) : "";
+    if (mode === "rec") subScore = c.pick_score != null ? "통합 점수 " + Number(c.pick_score).toFixed(1) : "";
     else if (mode === "volume") subScore = "거래량 점수 " + c.scores.volume + "/30";
     else if (mode === "momentum") subScore = "모멘텀 점수 " + c.scores.momentum + "/25";
     else if (mode === "pattern" && pm) subScore = "패턴 유사도 " + pm.similarity + "%";
@@ -1449,7 +1480,7 @@
     var html = "";
     if (activeTab === "rec") {
       var recRows = sortedCandidates("rec").map(function (c, i) { return rowHtml(c, "rec", i + 1); }).join("");
-      html += rowsCardHtml("오르기 전 추천 후보", "선취매 점수 순 · 이미 오른 종목은 제외·감점", recRows, "후보가 없습니다.");
+      html += rowsCardHtml("통합 추론 추천 후보", "4개 축 통합 점수 순 · 급등 완료·과열 종목 제외", recRows, "후보가 없습니다.");
     } else if (activeTab === "sideways") {
       html += renderSidewaysHtml();
     } else if (activeTab === "mabase") {
@@ -1737,24 +1768,25 @@
       "</div>" +
     "</div>";
 
-    // recommendation box (shown at top of the sheet when this coin is in TOP 3)
+    // 통합 추론 분석 (4개 축 결합) — 추천 상위 종목이면 순위·참고 가격대까지 표시
     var rc = recFor(d.symbol);
-    if (rc) {
+    var inf = d.inference;
+    if (inf && inf.pillars && inf.pillars.length && !inf.excluded) {
+      var infRank = rc ? "통합 추론 추천 " + rc.rank + "위 · " : "";
       html += '<section class="card rec-detail">' +
-        '<div class="card-head" style="padding:0 0 8px"><h2 class="card-title">오르기 전 추천 근거 및 참고 가격대</h2>' +
-        '<span class="card-sub">오르기 전 급등 예상 TOP 3 · ' + rc.rank + '위</span></div>' +
-        '<div class="rec-detail-top"><span class="rec-rank">' + rc.rank + '</span>' + recBadgeHtml(rc) + recStageHtml(rc) +
-          '<span class="rec-detail-score">선취매 점수<b>' + Number(rc.pick_score).toFixed(1) + '</b></span></div>' +
-        '<div style="margin-top:6px">' + recMetricsHtml(rc) + '</div>' +
-        '<div style="margin-top:6px">' + recTagsHtml(rc) + '</div>' +
-        '<p class="rec-headline" style="margin-top:8px">' + esc(rc.headline) + '</p>' +
-        '<div style="margin-top:6px">' + recSimHtml(rc) + recSim3Html(rc) + '</div>' +
-        '<div style="margin-top:8px">' + recLevelsHtml(rc) + '</div>' +
-        '<ul class="rec-basis">' + (rc.basis || []).map(function (b) {
-          return '<li><svg class="glyph" aria-hidden="true"><use href="#glyph-check-circle"></use></svg><span>' + esc(b) + '</span></li>';
-        }).join("") + '</ul>' +
-        '<p class="rec-risk"><svg class="glyph" aria-hidden="true"><use href="#glyph-alert-circle"></use></svg><span><b>주의</b> · ' + esc(rc.risk_note || "") + '</span></p>' +
-        '<p class="card-note">지지선·목표선은 최근 60분봉·일봉 저점/고점과 볼린저밴드에서 뽑은 참고 가격대이며, 투자 판단과 책임은 본인에게 있습니다.</p>' +
+        '<div class="card-head" style="padding:0 0 8px"><h2 class="card-title">통합 추론 분석</h2>' +
+        '<span class="card-sub">' + infRank + '4개 축 통합 점수 ' + Number(inf.score).toFixed(1) + '점</span></div>' +
+        '<div class="rec-detail-top"><span class="rec-badge' + (inf.matched >= 3 ? " strong" : "") + '">' + inf.matched + '/4 조건 동시 충족</span>' +
+          '<span class="rec-detail-score">통합 점수<b>' + Number(inf.score).toFixed(1) + '</b></span></div>' +
+        '<div style="margin-top:8px">' + pillarChipsHtml(inf) + '</div>' +
+        '<div style="margin-top:8px">' + recInferHtml(inf) + '</div>' +
+        (rc ? '<div style="margin-top:8px">' + recLevelsHtml(rc) + '</div>' : "") +
+        '<p class="card-note">4개 축 점수(바닥 이평 30 · BB 압축 30 · 횡보 매집 20 · 패턴·수급 20)에 동시 충족 가점(3개 +5 · 4개 +10)을 더한 통합 점수입니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다.</p>' +
+      '</section>';
+    } else if (inf && inf.excluded && inf.reasons && inf.reasons.length) {
+      html += '<section class="card rec-detail">' +
+        '<div class="card-head" style="padding:0 0 8px"><h2 class="card-title">통합 추론 제외</h2><span class="card-sub">급등 완료·과열 기준</span></div>' +
+        '<p class="rec-tier-reasons">' + esc(inf.reasons.join(" · ")) + '</p>' +
       '</section>';
     }
 

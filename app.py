@@ -361,7 +361,7 @@ def apply_ticker_overlay(payload, ticker):
             r["box_high"] = price_round(t["high_24h"])
         return r
 
-    for key in ("candidates", "recommendations", "watch_recommendations", "leaders", "sideways_picks", "ma_base_picks"):
+    for key in ("candidates", "recommendations", "watch_recommendations", "top_picks", "leaders", "sideways_picks", "ma_base_picks"):
         if isinstance(out.get(key), list):
             out[key] = [patch(x) for x in out[key]]
     if "symbol" in out and "price" in out:
@@ -1861,9 +1861,9 @@ PRE_VOLX_BURST = 8.0      # 8배 초과는 이미 분출로 낮게 평가
 PRE_TOP_N = 3
 PRE_WATCH_N = 2
 
-SCAN_KEY = "scan_v5"
-DETAIL_KEY_PREFIX = "d_v5_"
-LEADER_FEATS_KEY = "leader_feats_v5"
+SCAN_KEY = "scan_v6"
+DETAIL_KEY_PREFIX = "d_v6_"
+LEADER_FEATS_KEY = "leader_feats_v6"
 
 
 def _legacy_pick_score(det, t):
@@ -2984,202 +2984,437 @@ def _ma_base_metrics(daily, t, det=None):
     }
 
 
-def build_recommendations(analyzed, ticker):
-    """오르기 전(선취매) TOP 3, 차선 후보(watch), 제외된 이미 오른 종목 기록을 만든다."""
-    rows = []
-    pick_map = {}
+# ---- 4대 조건 통합 추론(Integrated Inference) ----
+# 축1 바닥·7/14/30일선 수렴(30) + 축2 60분봉 압축·전환 직전(30)
+# + 축3 횡보 박스권 매집(20) + 축4 유사패턴·수급(20) + 동시 충족 가점(3개 +5 · 4개 +10, 상한 100)
+INTEGRATED_TOP_N = 5
+INTEGRATED_W_MA = 30.0
+INTEGRATED_W_PRE = 30.0
+INTEGRATED_W_SIDE = 20.0
+INTEGRATED_W_PATTERN = 20.0
+INTEGRATED_PRE_OK = 45.0
+INTEGRATED_MIN_VALUE = 3e8   # 24h 거래대금 3억 원 미만 제외
+INTEGRATED_VOLX_LO = 1.1     # 거래량 초입 유입 구간 1.1~3.5배
+INTEGRATED_VOLX_HI = 3.5
+MA_OK_STATES = ("겹침 수렴", "14일선 돌파 · 30일선 직전", "14·30일선 돌파 직전")
+
+
+def _integrated_pillar_ma(mb):
+    """축1: 일봉 바닥 위치 + 7·14·30일선 수렴/돌파 직전 (0~30)."""
+    if not mb:
+        return 0.0
+    if mb.get("is_ma_base"):
+        return round(INTEGRATED_W_MA * clamp((mb.get("ma_base_score") or 0.0) / 100.0, 0.0, 1.0), 1)
+    bp = mb.get("bottom_pos_pct")
+    if bp is None:
+        return 0.0
+    # 엄격 제외(등락률·이평 상태 등)로 ma_base_score가 0이어도 각 요소로 부분 점수를 준다.
+    pts = 12.0 * clamp((MA_BASE_BOTTOM_PREF - bp) / 20.0, 0.0, 1.0)
+    st = mb.get("ma_state")
+    if st in MA_OK_STATES:
+        pts += 11.0
+    elif st == "수렴 접근":
+        pts += 4.0
+    sp = mb.get("ma_spread_pct")
+    if sp is not None:
+        pts += 4.0 * clamp((MA_BASE_SPREAD_MAX - sp) / (MA_BASE_SPREAD_MAX - 2.5), 0.0, 1.0)
+    rg = mb.get("range_14d_pct")
+    if rg is not None:
+        pts += 3.0 * clamp((MA_BASE_RANGE_MAX - rg) / 13.0, 0.0, 1.0)
+    return round(clamp(pts, 0.0, INTEGRATED_W_MA), 1)
+
+
+def _integrated_pillar_side(sw, chg24):
+    """축3: 24h 박스권·안정성·조용한 거래대금 유입 기반 횡보 매집 (0~20)."""
+    if sw.get("is_sideways"):
+        return round(INTEGRATED_W_SIDE * clamp((sw.get("sideways_score") or 0.0) / 100.0, 0.0, 1.0), 1)
+    rng = sw.get("range_24h_pct")
+    if rng is None:
+        return 0.0
+    tight = clamp((12.0 - rng) / 8.0, 0.0, 1.0)
+    calm = clamp((5.0 - abs(chg24)) / 3.5, 0.0, 1.0)
+    return round(8.0 * tight * calm, 1)
+
+
+def _integrated_pillar_pattern(m):
+    """축4: 과거 급등 유사패턴(최대 12) + 거래량 초입 유입(최대 8) (0~20)."""
+    sim, sim3 = m.get("sim"), m.get("sim3")
+    volx = m.get("volx") or 0.0
+    pts = 0.0
+    if sim is not None:
+        pts += 6.0 * clamp((sim - 40.0) / 45.0, 0.0, 1.0)
+    if sim3 is not None:
+        pts += 6.0 * clamp((sim3 - 40.0) / 45.0, 0.0, 1.0)
+    if 1.1 <= volx <= 2.5:
+        pts += 4.0 + 4.0 * clamp((volx - 1.1) / 1.0, 0.0, 1.0)      # 1.1배 4점 → 2.5배 8점
+    elif 2.5 < volx <= INTEGRATED_VOLX_HI:
+        pts += 8.0 - 2.0 * clamp((volx - 2.5) / 1.0, 0.0, 1.0)      # 3.5배 6점
+    elif INTEGRATED_VOLX_HI < volx <= 6.0:
+        pts += 6.0 - 4.0 * clamp((volx - INTEGRATED_VOLX_HI) / 2.5, 0.0, 1.0)  # 분출 조짐은 낮게
+    elif 1.0 <= volx < 1.1:
+        pts += 2.0 * clamp((volx - 1.0) / 0.1, 0.0, 1.0)
+    return round(clamp(pts, 0.0, INTEGRATED_W_PATTERN), 1)
+
+
+def _integrated_exclusions(det, t, m):
+    """통합 추천 하드 제외: 급등 완료·과열·급락·저유동성·리더·스테이블코인."""
+    sym = det.get("symbol") or ""
+    chg = float(t.get("change_24h") or 0.0)
+    value = float(t.get("value_24h") or det.get("value_24h") or 0.0)
+    reasons = []
+    if sym in STABLE_SYMBOLS:
+        reasons.append("스테이블코인")
+    if m.get("is_leader") or det.get("is_leader"):
+        reasons.append("최근 급등 기준(리더) 종목")
+    if chg > PRE_CHG_MAX:
+        reasons.append(f"전일대비 {chg:+.1f}% 이미 상승 (+{PRE_CHG_MAX:.0f}% 초과)")
+    if chg < PRE_CHG_MIN:
+        reasons.append(f"전일대비 {chg:+.1f}% 급락 ({PRE_CHG_MIN:.0f}% 미만)")
+    gain3 = m.get("gain3") or 0.0
+    gain6 = m.get("gain6") or 0.0
+    if gain3 >= PRE_GAIN3_MAX:
+        reasons.append(f"최근 3시간 {gain3 * 100:+.1f}% 상승 (+{PRE_GAIN3_MAX * 100:.1f}% 이상)")
+    if gain6 >= PRE_GAIN6_MAX:
+        reasons.append(f"최근 6시간 {gain6 * 100:+.1f}% 상승 (+{PRE_GAIN6_MAX * 100:.1f}% 이상)")
+    rsi = m.get("rsi")
+    if rsi is not None and rsi >= PRE_RSI_MAX:
+        reasons.append(f"RSI {rsi:.1f} 과열 ({PRE_RSI_MAX:.0f} 이상)")
+    bb = m.get("bb")
+    if bb is not None and bb >= PRE_BB_MAX:
+        reasons.append(f"볼린저 밴드 내 {bb * 100:.0f}% 상단 ({PRE_BB_MAX * 100:.0f}% 이상)")
+    if value < INTEGRATED_MIN_VALUE:
+        reasons.append(f"24h 거래대금 {won_short(value)}원 (3억 미만)")
+    return reasons
+
+
+def _integrated_summary_line(det, t, m, mb, sw, inf):
+    """왜 이 종목이 지금 뽑혔는지 4개 축을 실제 수치로 엮은 한국어 추론 문장."""
+    volx = m.get("volx") or 0.0
+    pre = m.get("pre") or 0.0
+    clauses = []
+
+    # 축1) 바닥 + 7·14·30일선
+    bp = mb.get("bottom_pos_pct")
+    ma_state = mb.get("ma_state")
+    spread = mb.get("ma_spread_pct")
+    if bp is not None:
+        if bp <= MA_BASE_BOTTOM_STRONG:
+            zone = f"90일 강바닥({bp:.1f}%)"
+        elif bp <= MA_BASE_BOTTOM_PREF:
+            zone = f"90일 바닥권({bp:.1f}%)"
+        elif bp <= MA_BASE_BOTTOM_MAX:
+            zone = f"90일 하단권({bp:.1f}%)"
+        else:
+            zone = f"90일 고점권({bp:.0f}%)"
+        if ma_state == "겹침 수렴" and spread is not None:
+            clauses.append(f"{zone}에서 7·14·30일선이 {spread:.1f}%로 겹쳐 있고")
+        elif ma_state == "14일선 돌파 · 30일선 직전" and spread is not None:
+            clauses.append(f"{zone}에서 7일선이 14일선을 돌파하고 30일선 직전이며")
+        elif ma_state == "14·30일선 돌파 직전":
+            clauses.append(f"{zone}에서 7일선이 14·30일선 돌파를 앞두고 있고")
+        elif ma_state == "수렴 접근" and spread is not None:
+            clauses.append(f"{zone}에서 7·14·30일선이 {spread:.1f}%로 수렴 중이고")
+        else:
+            clauses.append(f"{zone}에 위치하고")
+
+    # 축3) 횡보 박스권
+    rng = sw.get("range_24h_pct")
+    if sw.get("is_sideways") and rng is not None:
+        clauses.append(f"24h 박스권 변동폭 {rng:.1f}%로 횡보 중이며")
+    elif rng is not None:
+        clauses.append(f"24h 변동폭 {rng:.1f}%로 박스권(8% 이하)에 가깝고")
+
+    # 축2) 60분봉 BB 압축
+    bb_pct = m.get("bb_pct")
+    sq = m.get("squeeze_ratio")
+    if bb_pct is not None and bb_pct <= 0.30:
+        clauses.append(f"60분봉 볼린저 밴드폭이 최근 60시간 하위 {max(1, round(bb_pct * 100))}%까지 압축돼 있고")
+    elif sq is not None and sq <= 0.88:
+        clauses.append(f"60분봉 볼린저 밴드폭이 최근 12시간 평균보다 {(1.0 - sq) * 100:.0f}% 수축했고")
+    elif pre >= INTEGRATED_PRE_OK:
+        clauses.append(f"60분봉 압축·전환 점수 {pre:.0f}점으로 단기 반등 신호가 살아 있고")
+
+    # 축4) 유사패턴·수급
+    sim, sim3 = m.get("sim"), m.get("sim3")
+    flow_ok = INTEGRATED_VOLX_LO <= volx <= INTEGRATED_VOLX_HI
+    pat_head = None
+    if sim3 is not None and sim3 >= 55 and m.get("ref3_name"):
+        pat_head = f"3개월 전 {m['ref3_name']} 급등 직전 패턴과 {sim3}% 닮았"
+    elif sim is not None and sim >= 55 and m.get("leader_name"):
+        pat_head = f"{m['leader_name']} 급등 직전 패턴과 {sim}% 닮았"
+    if pat_head and flow_ok:
+        clauses.append(pat_head + f"고 최근 3시간 거래량도 평균의 {volx:.1f}배로 초입 유입 중이고")
+    elif pat_head:
+        clauses.append(pat_head + "고")
+    elif flow_ok:
+        clauses.append(f"최근 3시간 거래량이 평균의 {volx:.1f}배로 초입 유입 중이고")
+    elif volx > INTEGRATED_VOLX_HI:
+        clauses.append(f"최근 3시간 거래량이 평균의 {volx:.1f}배로 늘어난 상태이고")
+
+    # 전환 신호는 자리가 남을 때만 한 줄 추가
+    if len(clauses) < 4:
+        if m.get("cross_soon"):
+            clauses.append("EMA 5·20선 골든크로스가 임박했고")
+        elif m.get("hist") is not None and m["hist"] < 0 and m.get("hist_rising"):
+            clauses.append("MACD 히스토그램이 음수 구간에서 상승 전환 중이고")
+        elif m.get("macd_state") == "cross_up":
+            clauses.append("MACD가 골든크로스로 전환했고")
+        elif m.get("rsi") is not None and (m.get("rsi_delta") or 0) > 0 and 35.0 <= m["rsi"] <= 62.0:
+            clauses.append(f"RSI {m['rsi']:.1f}로 안정권에서 반등 중이고")
+
+    clauses = clauses[:4]
+    matched = inf["matched"]
+    score = inf["score"]
+    if not clauses:
+        return f"뚜렷하게 강한 축은 아직 없지만 4개 축 통합 점수 {score:.1f}점으로 후보에 남아 있어요."
+    if matched >= 4:
+        tail = "네 가지 조건이 모두 맞아떨어진 다중 신호 자리예요."
+    elif matched == 3:
+        tail = "세 가지 조건이 동시에 충족된 다중 신호 자리예요."
+    elif matched == 2:
+        tail = "두 가지 조건이 겹쳐 지켜볼 만한 자리예요."
+    else:
+        tail = "아직 동시 충족이 1개 이하라 관찰이 필요한 자리예요."
+    return " ".join(clauses).rstrip(",") + ", " + tail
+
+
+def _integrated_risk_note(det, t, m, mb, sw, inf, levels):
+    """가장 약한 축이나 확인이 필요한 리스크를 솔직하게 짚는 한 줄."""
+    pillars = {p["k"]: p for p in inf["pillars"]}
+    volx = m.get("volx") or 0.0
+    rsi = m.get("rsi")
+    chg = float(t.get("change_24h") or 0.0)
+    value = float(t.get("value_24h") or det.get("value_24h") or 0.0)
+    notes = []
+
+    if not pillars["pat"]["ok"]:
+        if volx < INTEGRATED_VOLX_LO:
+            notes.append(f"최근 3시간 거래량이 평균의 {volx:.1f}배로 아직 약해 거래량 유입 확인 후 판단하는 게 좋아요.")
+        elif volx > INTEGRATED_VOLX_HI:
+            notes.append(f"최근 3시간 거래량이 평균의 {volx:.1f}배로 이미 늘어 추가 분출 여부를 확인하는 게 좋아요.")
+        else:
+            notes.append("과거 급등 사례와의 유사패턴 점수가 낮아 패턴 근거는 약한 편이에요.")
+    if not pillars["sw"]["ok"]:
+        rng = sw.get("range_24h_pct")
+        if abs(chg) > SIDEWAYS_CHG_MAX:
+            notes.append(f"전일대비 {chg:+.1f}%로 횡보 안정권(±{SIDEWAYS_CHG_MAX:.1f}%)을 벗어나 있어요.")
+        elif rng is not None:
+            notes.append(f"24h 변동폭이 {rng:.1f}%로 박스권 기준(8% 이하)을 넘어 횡보 매집은 아직 부족해요.")
+        else:
+            notes.append("24h 박스권 횡보 근거가 부족해요.")
+    if not pillars["ma"]["ok"]:
+        bp = mb.get("bottom_pos_pct")
+        if bp is None:
+            notes.append("일봉 데이터가 부족해 바닥 이평수렴 판단이 어려워요.")
+        elif bp > MA_BASE_BOTTOM_PREF:
+            notes.append(f"90일 바닥 위치가 {bp:.0f}%로 바닥권(45% 이하)까지 여유가 있어요.")
+        elif not mb.get("ma_state"):
+            notes.append("7·14·30일선이 아직 수렴·돌파 직전 상태가 아니에요.")
+        else:
+            notes.append("7·14·30일선 겹침이 약해 일봉 바닥 신호가 부족해요.")
+    if not pillars["bb"]["ok"]:
+        notes.append(f"60분봉 압축·전환 점수가 {m.get('pre') or 0.0:.0f}점으로 아직 약해(45점 미만) 단기 반등 확인이 필요해요.")
+
+    extra = None
+    if rsi is not None and rsi >= 60.0:
+        extra = f"RSI {rsi:.1f}로 과열 문턱(65)에 가까우니 추격은 주의하세요."
+    elif chg >= 5.0:
+        extra = f"전일대비 {chg:+.1f}% 초기 상승분이 있어 되돌림을 주의하세요."
+    elif value < 1e9:
+        extra = f"24h 거래대금 {won_short(value)}원으로 유동성이 얇아요."
+    elif m.get("e60") and t["price"] < m["e60"]:
+        extra = "EMA 60선 아래로 중기 추세는 아직 약세예요."
+    if not notes:
+        notes.append(extra or "압축 구간이 꺾이면 신호가 무효화될 수 있어요.")
+    elif extra and len(notes[0]) + len(extra) <= 110:
+        notes.append(extra)
+    text = " ".join(notes[:2])
+    sup = (levels or {}).get("support_price")
+    if sup is not None and len(text) <= 80:
+        text += f" 참고 지지선 {_won_price(sup)} 이탈 시 신호가 약해질 수 있어요."
+    return text
+
+
+def _integrated_inference(det, t, m, levels=None):
+    """4개 축을 100점 척도로 결합하고 동시 충족(Confluence) 개수·가점·자연어 추론을 만든다."""
+    mb = det.get("ma_base") or {}
+    sw = det.get("sideways") or {}
+    excluded = _integrated_exclusions(det, t, m)
+    if excluded:
+        return {"excluded": True, "reasons": excluded, "score": 0.0, "matched": 0, "bonus": 0.0, "pillars": []}
+
+    pts_ma = _integrated_pillar_ma(mb)
+    pts_pre = round(INTEGRATED_W_PRE * clamp((m.get("pre") or 0.0) / 100.0, 0.0, 1.0), 1)
+    pts_side = _integrated_pillar_side(sw, float(t.get("change_24h") or 0.0))
+    pts_pat = _integrated_pillar_pattern(m)
+
+    sim, sim3 = m.get("sim"), m.get("sim3")
+    volx = m.get("volx") or 0.0
+    bp = mb.get("bottom_pos_pct")
+    ok_ma = bool(bp is not None and bp <= MA_BASE_BOTTOM_PREF and mb.get("ma_state") in MA_OK_STATES)
+    ok_pre = (m.get("pre") or 0.0) >= INTEGRATED_PRE_OK
+    ok_side = bool(sw.get("is_sideways"))
+    ok_pat = bool(
+        (sim3 is not None and sim3 >= 60)
+        or (sim is not None and sim >= 55)
+        or (INTEGRATED_VOLX_LO <= volx <= INTEGRATED_VOLX_HI)
+    )
+    matched = int(ok_ma) + int(ok_pre) + int(ok_side) + int(ok_pat)
+    bonus = 10.0 if matched == 4 else (5.0 if matched == 3 else 0.0)
+    score = round(clamp(pts_ma + pts_pre + pts_side + pts_pat + bonus, 0.0, 100.0), 1)
+
+    pillars = [
+        {"k": "ma", "l": "바닥 이평", "s": pts_ma, "m": 30, "ok": ok_ma},
+        {"k": "bb", "l": "BB 압축", "s": pts_pre, "m": 30, "ok": ok_pre},
+        {"k": "sw", "l": "횡보 매집", "s": pts_side, "m": 20, "ok": ok_side},
+        {"k": "pat", "l": "패턴·수급", "s": pts_pat, "m": 20, "ok": ok_pat},
+    ]
+    inf = {
+        "excluded": False,
+        "score": score,
+        "matched": matched,
+        "bonus": bonus,
+        "pillars": pillars,
+    }
+    inf["summary_line"] = _integrated_summary_line(det, t, m, mb, sw, inf)
+    inf["risk_note"] = _integrated_risk_note(det, t, m, mb, sw, inf, levels)
+    return inf
+
+
+def build_integrated_recommendations(analyzed, ticker):
+    """4대 조건 통합 추론 상위 5종목 + 추론 메타 + 후보별 점수 맵을 만든다."""
+    rows, excluded_rows = [], []
     for det in analyzed:
         sym = det["symbol"]
         t = ticker.get(sym)
         if not t:
             continue
-        m = _rec_metrics(det, t)
-        m["legacy_pick"] = _legacy_pick_score(det, t)
-        m["stage"] = _rec_stage(m)
-        m["reason_tags"] = _rec_tags(det, m)
-        m["headline"] = " · ".join(m["reason_tags"][1:]) or m["reason_tags"][0]
-        base_eligible = sym not in STABLE_SYMBOLS
-        rows.append(
-            {
-                "det": det,
-                "t": t,
-                "m": m,
-                "base_eligible": base_eligible,
-                "strict": base_eligible and m["strict_ok"] and not m["is_leader"],
-            }
-        )
+        m = det.get("_rec_m") or _rec_metrics(det, t)
+        levels = _rec_levels(det, t)
+        inf = det.get("inference") or _integrated_inference(det, t, m, levels)
+        det["inference"] = inf
+        if inf.get("excluded"):
+            excluded_rows.append((det, t, m, inf))
+        else:
+            rows.append({"det": det, "t": t, "m": m, "inf": inf})
 
-    # 이전(v2) 방식 순위 — 무엇이 바뀌었는지 비교·표시용
-    legacy_pool = sorted(
-        [r for r in rows if r["base_eligible"] and not r["m"]["is_leader"]],
-        key=lambda r: -r["m"]["legacy_pick"],
-    )
-    legacy_rank = {r["det"]["symbol"]: i + 1 for i, r in enumerate(legacy_pool)}
+    rows.sort(key=lambda r: (-r["inf"]["score"], -r["inf"]["matched"], -(r["m"].get("pre") or 0.0), -(r["det"].get("value_24h") or 0.0)))
+    excluded_rows.sort(key=lambda x: -(x[2].get("pre") or 0.0))
 
+    def _stage(matched):
+        if matched >= 4:
+            return "4축 완전 정렬"
+        if matched == 3:
+            return "3축 동시 충족"
+        if matched == 2:
+            return "2축 부분 충족"
+        return "1축 이하 관찰"
+
+    pick_map = {}
     for r in rows:
-        m, det = r["m"], r["det"]
+        det, inf = r["det"], r["inf"]
+        matched = inf["matched"]
         pick_map[det["symbol"]] = {
-            "pick_score": m["pre"],
+            "pick_score": inf["score"],
+            "pick_badge": f"{matched}/4 동시 충족",
+            "recommend_rank": None,
+            "pick_stage": _stage(matched),
+            "already_pumped": False,
+            "reason_tags": [p["l"] for p in inf["pillars"] if p["ok"]],
+            "tier": "integrated",
+        }
+    for det, t, m, inf in excluded_rows:
+        pick_map[det["symbol"]] = {
+            "pick_score": round(m.get("pre") or 0.0, 1),
             "pick_badge": None,
             "recommend_rank": None,
-            "pick_stage": m["stage"],
-            "already_pumped": m["already_pumped"],
-            "reason_tags": m["reason_tags"],
-            "legacy_pick_score": round(m["legacy_pick"], 1),
-            "legacy_rank": legacy_rank.get(det["symbol"]),
+            "pick_stage": None,
+            "already_pumped": bool(m.get("pump_reasons")),
+            "reason_tags": m.get("reason_tags") or [],
             "tier": None,
         }
 
-    def make_item(r, rank, tier):
-        det, t, m = r["det"], r["t"], r["m"]
+    recs = []
+    for i, r in enumerate(rows[:INTEGRATED_TOP_N]):
+        det, t, m, inf = r["det"], r["t"], r["m"], r["inf"]
         levels = _rec_levels(det, t)
-        factors = _rec_factors(det, m)
-        badge = _rec_badge(m, rank, tier)
-        pm = pick_map[det["symbol"]]
-        pm["recommend_rank"] = rank if tier == "strict" else None
-        pm["pick_badge"] = badge
-        pm["tier"] = tier
-        sw = det.get("sideways") or {}
         item = {
-            "rank": rank,
-            "tier": tier,
+            "rank": i + 1,
             "symbol": det["symbol"],
             "name": det["name"],
-            "english_name": det["english_name"],
-            "badge": badge,
-            "stage": m["stage"],
-            "pick_score": m["pre"],
-            "is_sideways": bool(sw.get("is_sideways")),
-            "range_24h_pct": sw.get("range_24h_pct"),
-            "sideways_score": sw.get("sideways_score"),
-            "box_low": sw.get("box_low"),
-            "box_high": sw.get("box_high"),
-            "already_pumped": bool(m["already_pumped"]),
-            "reason_tags": m["reason_tags"],
+            "badge": f"{inf['matched']}/4 조건 동시 충족",
+            "matched": inf["matched"],
+            "int_score": inf["score"],
+            "stage": _stage(inf["matched"]),
             "price": det["price"],
             "change_24h": det["change_24h"],
             "value_short": won_short(det["value_24h"]),
-            "value_24h": det["value_24h"],
-            "rsi": m["rsi"],
-            "rsi_delta": m["rsi_delta"],
-            "bb_percent": m["bb"],
-            "bb_width_pctile": m["bb_pct"],
-            "vol_mult_3h": round(m["volx"], 2),
-            "gain3_pct": round(m["gain3"] * 100.0, 2),
-            "gain6_pct": round(m["gain6"] * 100.0, 2),
-            "headline": m["headline"],
-            "similarity": m["sim"],
-            "pattern_leader_name": m["leader_name"],
-            "pattern_label": (
-                f"{m['leader_name']} 급등 직전과 {m['sim']}% 유사" if (m["sim"] is not None and m["leader_name"]) else None
-            ),
-            "similarity_3m": m.get("sim3"),
-            "pattern_3m_ref": (
-                {
-                    "ref_symbol": m["ref3_symbol"],
-                    "ref_name": m["ref3_name"],
-                    "surge_date": m["ref3_date"],
-                    "surge_month": m["ref3_month"],
-                    "surge_pct": m["ref3_pct"],
-                    "pattern_type": m["ref3_type"],
-                }
-                if m.get("sim3") is not None
-                else None
-            ),
-            "pattern_3m_label": (
-                f"3개월 급등[{m['ref3_name']} {m['ref3_month']}월 +{m['ref3_pct']:.0f}%] {m['sim3']}% 유사"
-                if (m.get("sim3") is not None and m.get("ref3_name"))
-                else None
-            ),
+            "pillars": inf["pillars"],
+            "summary_line": inf["summary_line"],
+            "risk_note": inf["risk_note"],
             "support_price": levels["support_price"],
             "support_basis": levels["support_basis"],
             "support_pct": levels["support_pct"],
             "target_price": levels["target_price"],
             "target_basis": levels["target_basis"],
             "target_pct": levels["target_pct"],
-            "risk_note": _rec_risk(det, t, m, levels),
-            "basis": factors[:5],
-            "components": m["components"],
-            "cautions": [
-                "기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 투자 판단과 책임은 본인에게 있습니다.",
-            ],
         }
-        if tier == "watch":
-            item["tier_reasons"] = r.get("tier_reasons") or m["block_reasons"][:3]
-        return item
+        recs.append(item)
+        pick_map[det["symbol"]]["recommend_rank"] = i + 1
 
-    strict_pool = sorted(
-        [r for r in rows if r["strict"]], key=lambda r: (-r["m"]["pre"], -r["m"]["legacy_pick"])
-    )
-    recs = []
-    for i, r in enumerate(strict_pool[:PRE_TOP_N]):
-        recs.append(make_item(r, i + 1, "strict"))
+    # /api/load 64KB 제한을 위해 컴팩트 키로 상위 5종목 요약을 함께 내려준다.
+    top_picks = [
+        {
+            "s": r["det"]["symbol"],
+            "n": r["det"]["name"],
+            "p": r["det"]["price"],
+            "ch": r["det"]["change_24h"],
+            "sc": r["inf"]["score"],
+            "m": r["inf"]["matched"],
+        }
+        for r in rows[:INTEGRATED_TOP_N]
+    ]
 
-    # 차선 후보: 엄격 조건에 하나 정도 못 미친 종목 — '추격 매수 주의' 라벨을 달아 별도 표시
-    watch_pool = []
+    dist = {"0": 0, "1": 0, "2": 0, "3": 0, "4": 0}
     for r in rows:
-        if r["strict"] or not r["base_eligible"] or r["m"]["is_leader"] or r["m"]["already_pumped"]:
-            continue
-        if r["m"]["near_ok"]:
-            r["tier_reasons"] = r["m"]["block_reasons"][:3] or ["엄격 조건 일부 미달"]
-            watch_pool.append(r)
-    watch_pool.sort(key=lambda r: (-r["m"]["pre"], -r["m"]["legacy_pick"]))
-    watch_items = []
-    for i, r in enumerate(watch_pool[:PRE_WATCH_N]):
-        watch_items.append(make_item(r, i + 1, "watch"))
+        key = str(r["inf"]["matched"])
+        dist[key] = dist.get(key, 0) + 1
 
-    # 이전(v2) 점수 상위였지만 이미 올라 제외한 종목 — 왜 빠졌는지 확인용
-    excluded = []
-    pumped_rows = [r for r in rows if r["base_eligible"] and r["m"]["already_pumped"]]
-    pumped_rows.sort(key=lambda r: (legacy_rank.get(r["det"]["symbol"], 999), -r["m"]["legacy_pick"]))
-    for r in pumped_rows[:5]:
-        det, m = r["det"], r["m"]
-        excluded.append(
+    excluded_public = []
+    for det, t, m, inf in excluded_rows[:5]:
+        excluded_public.append(
             {
                 "symbol": det["symbol"],
                 "name": det["name"],
                 "price": det["price"],
                 "change_24h": det["change_24h"],
-                "rsi": m["rsi"],
-                "bb_percent": m["bb"],
-                "vol_mult_3h": round(m["volx"], 2),
-                "gain3_pct": round(m["gain3"] * 100.0, 2),
-                "gain6_pct": round(m["gain6"] * 100.0, 2),
-                "already_pumped": True,
-                "reasons": m["pump_reasons"][:4],
-                "legacy_pick_score": round(m["legacy_pick"], 1),
-                "legacy_rank": legacy_rank.get(det["symbol"]),
-                "was_legacy_top3": legacy_rank.get(det["symbol"], 99) <= PRE_TOP_N,
+                "rsi": m.get("rsi"),
+                "bb_percent": m.get("bb"),
+                "reasons": (inf.get("reasons") or [])[:3],
             }
         )
 
     shortfall = None
-    if len(recs) < PRE_TOP_N:
-        shortfall = (
-            f"엄격 조건 통과 종목 {len(recs)}개 (추격 매수 방지) — "
-            f"부족한 {PRE_TOP_N - len(recs)}자리는 이미 오른 종목으로 채우지 않았습니다."
-        )
+    if len(recs) < INTEGRATED_TOP_N:
+        shortfall = f"통합 추론 통과 종목 {len(recs)}개 — 급등 완료·과열 종목으로 채우지 않았습니다."
+
     rec_meta = {
-        "version": "presurge-v2",
-        "criteria": "전일 -8%~+8% · 3시간 +4.5% 미만 · 6시간 +6.5% 미만 · RSI 65 미만 · BB %B 0.88 미만 · 급등 리더 제외 · 24h 거래대금 5억 이상 · 횡보 박스권 매집 가점(최대 6점) · 바닥 이평수렴(7·14·30일선) 가점(최대 6점)",
-        "strict_count": len(recs),
-        "strict_target": PRE_TOP_N,
-        "watch_count": len(watch_items),
+        "version": "integrated-v1",
+        "criteria": "4개 축(바닥 이평 30 · BB 압축 30 · 횡보 매집 20 · 패턴·수급 20) + 동시 충족 가점(3개 +5 · 4개 +10) · 급등 완료/과열 제외",
+        "top_n": len(recs),
+        "target": INTEGRATED_TOP_N,
         "shortfall_note": shortfall,
-        "excluded_pumped": excluded,
-        "legacy_top3": [
-            {
-                "symbol": r["det"]["symbol"],
-                "name": r["det"]["name"],
-                "legacy_pick_score": round(r["m"]["legacy_pick"], 1),
-                "change_24h": r["det"]["change_24h"],
-                "rsi": r["m"]["rsi"],
-                "already_pumped": r["m"]["already_pumped"],
-            }
-            for r in legacy_pool[:PRE_TOP_N]
-        ],
     }
-    return recs, watch_items, rec_meta, pick_map
+    inference_meta = {
+        "version": "integrated-v1",
+        "weights": {"ma": 30, "pre": 30, "side": 20, "pattern": 20},
+        "bonus": {"3": 5, "4": 10},
+        "matched_dist": dist,
+        "eligible": len(rows),
+        "excluded": len(excluded_rows),
+        "excluded_overheated": excluded_public,
+    }
+    return recs, rec_meta, pick_map, inference_meta, top_picks
 
 
 # ---------------------------------------------------------------- scan
@@ -3625,6 +3860,13 @@ def build_scan():
             det["ma_base"] = _ma_base_metrics(det.get("_daily") or [], ticker[sym], det)
         except Exception:
             det["ma_base"] = {"is_ma_base": False, "ma_base_score": 0.0, "ma_state": None}
+        # 4대 조건 통합 추론 — 4개 축 점수·동시 충족·자연어 추론을 종목별로 계산해 둔다.
+        try:
+            det["_rec_m"] = _rec_metrics(det, ticker[sym])
+            det["inference"] = _integrated_inference(det, ticker[sym], det["_rec_m"], _rec_levels(det, ticker[sym]))
+        except Exception:
+            det["_rec_m"] = None
+            det["inference"] = None
 
         # public candidate row for /api/load (목록에서는 쓰지 않는 시리즈·신호 상세는 빼서 응답을 가볍게 유지)
         sc = det["scores"]
@@ -3686,8 +3928,11 @@ def build_scan():
     for i, c in enumerate(candidates):
         c["rank"] = i + 1
 
-    # ---- 오르기 전(선취매) 추천 TOP 3 + 차선 후보 + 제외된 이미 오른 종목
-    recommendations, watch_recommendations, rec_meta, pick_map = build_recommendations(analyzed, ticker)
+    # ---- 4대 조건 통합 추론 추천 TOP 5 + 제외된 급등·과열 종목
+    recommendations, rec_meta, pick_map, inference_meta, top_picks = build_integrated_recommendations(analyzed, ticker)
+    watch_recommendations = []
+    inference_meta["as_of"] = now_ts
+    inference_meta["as_of_label"] = datetime.fromtimestamp(now_ts, KST).strftime("%m/%d %H:%M")
     for c in candidates:
         pk = pick_map.get(c["symbol"]) or {}
         c["pick_score"] = pk.get("pick_score")
@@ -3808,6 +4053,8 @@ def build_scan():
         "recommendations": recommendations,
         "watch_recommendations": watch_recommendations,
         "rec_meta": rec_meta,
+        "top_picks": top_picks,
+        "inference_meta": inference_meta,
         "sideways_picks": sideways_picks,
         "sideways_meta": sideways_meta,
         "ma_base_picks": ma_base_picks,
@@ -3877,6 +4124,7 @@ def finalize_detail(det, leaders=None):
         "box_high": (det.get("sideways") or {}).get("box_high"),
         "sideways": det.get("sideways"),
         "ma_base": det.get("ma_base"),
+        "inference": det.get("inference"),
         "is_leader": bool(det.get("is_leader")),
         "updating": False,
     }
@@ -3885,7 +4133,7 @@ def finalize_detail(det, leaders=None):
 def get_scan(force=False):
     if not force:
         cached, _ = cache_get(SCAN_KEY, SCAN_TTL)
-        if cached and "recommendations" in cached and "rec_meta" in cached and "leaders_3m" in cached and "sideways_picks" in cached and "ma_base_picks" in cached:
+        if cached and "recommendations" in cached and "rec_meta" in cached and "leaders_3m" in cached and "sideways_picks" in cached and "ma_base_picks" in cached and "inference_meta" in cached and "top_picks" in cached:
             return cached
     try:
         return build_scan()
@@ -3915,6 +4163,8 @@ def get_scan(force=False):
             "recommendations": [],
             "watch_recommendations": [],
             "rec_meta": None,
+            "top_picks": [],
+            "inference_meta": None,
             "sideways_picks": [],
             "sideways_meta": None,
             "ma_base_picks": [],
@@ -3981,7 +4231,7 @@ def api_coin(symbol):
         return jsonify({"error": "잘못된 심볼입니다."}), 400
 
     cached, _ = cache_get(f"{DETAIL_KEY_PREFIX}{sym}", CANDLE_TTL)
-    if cached and "pattern_3m" in cached and "ma_base" in cached:
+    if cached and "pattern_3m" in cached and "ma_base" in cached and "inference" in cached:
         try:
             live_ticker, _ = get_live_ticker()
             cached = apply_ticker_overlay(cached, live_ticker)
@@ -4070,6 +4320,11 @@ def api_coin(symbol):
         det["ma_base"] = _ma_base_metrics(det.get("_daily") or [], t, det)
     except Exception:
         det["ma_base"] = None
+    try:
+        det["_rec_m"] = _rec_metrics(det, t)
+        det["inference"] = _integrated_inference(det, t, det["_rec_m"], _rec_levels(det, t))
+    except Exception:
+        det["inference"] = None
     payload = finalize_detail(det)
     try:
         live_ticker, _ = get_live_ticker()

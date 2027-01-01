@@ -18,6 +18,9 @@ import requests
 from flask import Flask, jsonify, request, send_from_directory
 
 app = Flask(__name__)
+# /api/load 응답을 컴팩트하게 내려 64KB 제한 안에 여유를 둔다(한글 \uXXXX 이스케이프 제거).
+app.json.ensure_ascii = False
+app.json.compact = True
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KST = timezone(timedelta(hours=9))
@@ -52,6 +55,13 @@ TOP_GAINER_N = 8
 MIN_GAINER_VALUE = 1e8  # 1억 원: ignore dust coins in the 24h gainer pool
 QUIET_MIN_VALUE = 5e8  # 5억 원: 오르기 전 후보(조용한 유동성 종목) 최소 거래대금
 LEADER_MIN_VALUE = 5e8  # 5억 원: liquidity floor for a "surge leader"
+# ---- 횡보(박스권) 매집 후보 풀 ----
+SIDEWAYS_MIN_VALUE = 3e8   # 3억 원: 횡보 후보 최소 24h 거래대금
+SIDEWAYS_POOL_N = 8        # 기존 후보 풀에 추가로 분석할 횡보 전용 종목 수
+SIDEWAYS_CHG_MAX = 3.5     # 전일대비 |등락률| ≤ 3.5%
+SIDEWAYS_RANGE_MAX = 8.0   # 24h 고가·저가 박스 변동폭 ≤ 8.0%
+SIDEWAYS_BAR_N = 20        # 60분봉 최근 20봉 변동폭
+SIDEWAYS_PICK_N = 10       # /api/load sideways_picks 최대 개수
 HOUR_BARS = 120
 DAY_BARS = 110
 PATTERN_LEN = 24
@@ -319,9 +329,15 @@ def apply_ticker_overlay(payload, ticker):
             r["high_24h"] = price_round(t["high_24h"])
         if "low_24h" in r:
             r["low_24h"] = price_round(t["low_24h"])
+        if "range_24h_pct" in r and t.get("high_24h") and t.get("low_24h") and t["low_24h"] > 0:
+            r["range_24h_pct"] = round((t["high_24h"] - t["low_24h"]) / t["low_24h"] * 100.0, 2)
+        if "box_low" in r and t.get("low_24h"):
+            r["box_low"] = price_round(t["low_24h"])
+        if "box_high" in r and t.get("high_24h"):
+            r["box_high"] = price_round(t["high_24h"])
         return r
 
-    for key in ("candidates", "recommendations", "watch_recommendations", "leaders"):
+    for key in ("candidates", "recommendations", "watch_recommendations", "leaders", "sideways_picks"):
         if isinstance(out.get(key), list):
             out[key] = [patch(x) for x in out[key]]
     if "symbol" in out and "price" in out:
@@ -1821,9 +1837,9 @@ PRE_VOLX_BURST = 8.0      # 8배 초과는 이미 분출로 낮게 평가
 PRE_TOP_N = 3
 PRE_WATCH_N = 2
 
-SCAN_KEY = "scan_v3"
-DETAIL_KEY_PREFIX = "d_v3_"
-LEADER_FEATS_KEY = "leader_feats_v3"
+SCAN_KEY = "scan_v4"
+DETAIL_KEY_PREFIX = "d_v4_"
+LEADER_FEATS_KEY = "leader_feats_v4"
 
 
 def _legacy_pick_score(det, t):
@@ -1968,6 +1984,8 @@ def _rec_metrics(det, t):
     p3 = det.get("pattern_3m")
     sim3 = p3["similarity"] if p3 else None
     is_leader = bool(det.get("is_leader"))
+    sw = det.get("sideways") or {}
+    sw_on = bool(sw.get("is_sideways"))
 
     # ---- 볼린저 밴드폭 추세(스퀴즈): 현재 폭이 최근 평균·과거보다 좁아지고 있는지
     bw_series = [w for w in (inds.get("bb_width") or []) if w is not None]
@@ -2118,6 +2136,11 @@ def _rec_metrics(det, t):
     if value < PRE_MIN_VALUE:
         over += 6.0
 
+    # ---- 7) 횡보 박스권 매집 보너스 0~6점 — 강한 횡보 종목이 TOP 3에도 자연스럽게 경쟁하도록
+    sw_bonus = 0.0
+    if sw_on:
+        sw_bonus = 6.0 * clamp(((sw.get("sideways_score") or 0.0) - 40.0) / 45.0, 0.0, 1.0)
+
     comp = {
         "squeeze": round(sq, 1),
         "volume": round(vq, 1),
@@ -2125,9 +2148,10 @@ def _rec_metrics(det, t):
         "quiet": round(pq, 1),
         "pattern": round(pt, 1),
         "liquidity": round(liq, 1),
+        "sideways": round(sw_bonus, 1),
         "over": round(over, 1),
     }
-    pre = round(clamp(sq + vq + tr + pq + pt + liq - over, 0.0, 100.0), 1)
+    pre = round(clamp(sq + vq + tr + pq + pt + liq - over + sw_bonus, 0.0, 100.0), 1)
 
     # 차선 후보(엄격 조건에 하나 정도 못 미친 종목) 허용 범위
     near_ok = (
@@ -2172,6 +2196,8 @@ def _rec_metrics(det, t):
         "hist_rising2": hist_rising2,
         "cross_soon": cross_soon,
         "is_leader": is_leader,
+        "is_sideways": sw_on,
+        "sideways_score": sw.get("sideways_score"),
         "value_24h": value,
         "already_pumped": already_pumped,
         "strict_ok": strict_ok,
@@ -2207,6 +2233,9 @@ def _rec_tags(det, m):
     else:
         tags.append(f"전일 {chg:+.1f}% 초입 구간")
     signals = []
+    sw = det.get("sideways") or {}
+    if sw.get("is_sideways"):
+        signals.append((m["components"].get("sideways", 0.0) * 5.0, f"횡보 박스 변동폭 {sw.get('range_24h_pct', 0.0):.1f}% · 박스권 매집"))
     if m["bb_pct"] is not None and m["bb_pct"] <= 0.3:
         signals.append((m["components"]["squeeze"], f"BB 스퀴즈 압축 (밴드폭 하위 {max(1, round(m['bb_pct'] * 100))}%)"))
     elif m["squeeze_ratio"] <= 0.88:
@@ -2265,6 +2294,11 @@ def _rec_badge(m, rank, tier="strict"):
 def _rec_factors(det, m):
     """추천 상세에 보여 줄 선정 근거(오르기 전 신호 중심)."""
     factors = []
+    sw = det.get("sideways") or {}
+    if sw.get("is_sideways"):
+        factors.append(
+            f"24시간 박스권 변동폭 {sw.get('range_24h_pct', 0.0):.1f}%의 횡보 구간 — 박스 하단 {_won_price(sw.get('box_low'))} ~ 상단 {_won_price(sw.get('box_high'))} 사이 등락, 횡보 매집 점수 {sw.get('sideways_score', 0.0)}점"
+        )
     if m["bb_pct"] is not None and m["bb_pct"] <= 0.3:
         factors.append(
             f"볼린저 밴드폭이 최근 60시간 중 하위 {max(1, round(m['bb_pct'] * 100))}% — 변동성 압축(스퀴즈)으로 확장 대기"
@@ -2406,6 +2440,270 @@ def _rec_risk(det, t, m, levels):
     return " · ".join(parts[:3])
 
 
+# ---- 횡보(박스권) 매집 판정·점수 ----
+SIDEWAYS_W_BOX = 25.0
+SIDEWAYS_W_SQUEEZE = 20.0
+SIDEWAYS_W_VOLUME = 20.0
+SIDEWAYS_W_TREND = 17.0
+SIDEWAYS_W_PATTERN = 12.0
+SIDEWAYS_W_LIQUIDITY = 6.0
+
+
+def _sideways_metrics(det, t):
+    """횡보(박스권) 매집 여부와 0~100 점수, 박스 하단·상단, 이유 태그를 계산한다.
+
+    판정: 스테이블코인·급등 리더 제외, 24h 거래대금 3억↑, 전일대비 |±3.5%| 이내,
+          24h 고가·저가 변동폭 8% 이하.
+    점수: 박스 안정성(25) + BB 스퀴즈(20) + 거래량 점진 유입(20) +
+          이평·MACD 수렴(17) + 과거 급등 직전 패턴 유사도(12) + 유동성(6) - 경계 감점.
+    """
+    ind = det.get("indicators") or {}
+    inds = det.get("_inds") or {}
+    hourly = det.get("_hourly") or []
+    sym = det.get("symbol") or ""
+    price = float(t["price"])
+    chg = float(t["change_24h"])
+    value = float(t.get("value_24h") or det.get("value_24h") or 0.0)
+    is_leader = bool(det.get("is_leader"))
+
+    # 24h 박스(고가·저가) — 빗썸 ticker의 24h 고가/저가, 없으면 60분봉 24개로 대체
+    seg24 = hourly[-24:] if hourly else []
+    h24 = t.get("high_24h") or (max((c["h"] for c in seg24), default=price))
+    l24 = t.get("low_24h") or (min((c["l"] for c in seg24), default=price))
+    h24 = max(float(h24), price)
+    l24 = min(float(l24), price)
+    if l24 <= 0:
+        l24 = price if price > 0 else 1e-12
+    range_24h = _range_pct(h24, l24) or 0.0
+
+    # 60분봉 최근 20봉 변동폭
+    seg20 = hourly[-SIDEWAYS_BAR_N:] if hourly else []
+    if seg20:
+        range_20h = _range_pct(max(c["h"] for c in seg20), min(c["l"] for c in seg20)) or 0.0
+    else:
+        range_20h = range_24h
+
+    rsi = ind.get("rsi")
+    rsi_delta = ind.get("rsi_delta") or 0.0
+    bb = ind.get("bb_percent")
+    bb_pct = ind.get("bb_width_pctile")
+    volx = ind.get("recent_vol_mult")
+    volx = float(volx) if volx is not None else 0.0
+    e5, e20, e60 = ind.get("ema5"), ind.get("ema20"), ind.get("ema60")
+    macd_state = ind.get("macd_state")
+    hist = ind.get("macd_hist")
+    hist_rising = bool(ind.get("hist_rising"))
+    hist_rising2 = bool(ind.get("hist_rising2"))
+    cross_soon = bool(ind.get("ema_cross_soon"))
+    ema_above = bool(e5 and e20 and e5 > e20)
+
+    # 볼린저 밴드폭 수축 비율(현재 폭 ÷ 최근 12시간 평균 폭)
+    bw_series = [w for w in (inds.get("bb_width") or []) if w is not None]
+    bw_now = bw_series[-1] if bw_series else ind.get("bb_width")
+    bw_avg12 = mean(bw_series[-12:]) if len(bw_series) >= 12 else (mean(bw_series) if bw_series else bw_now)
+    squeeze_ratio = (bw_now / bw_avg12) if (bw_now and bw_avg12 and bw_avg12 > 0) else 1.0
+
+    # EMA 5·20·60 수렴도(%)
+    ema_vals = [v for v in (e5, e20, e60) if v]
+    if len(ema_vals) >= 3 and min(ema_vals) > 0:
+        ema_spread_pct = (max(ema_vals) - min(ema_vals)) / min(ema_vals) * 100.0
+    else:
+        ema_spread_pct = None
+
+    pm = det.get("pattern_match")
+    sim = pm["similarity"] if pm else None
+    p3 = det.get("pattern_3m")
+    sim3 = p3["similarity"] if p3 else None
+
+    is_sideways = (
+        sym not in STABLE_SYMBOLS
+        and not is_leader
+        and value >= SIDEWAYS_MIN_VALUE
+        and abs(chg) <= SIDEWAYS_CHG_MAX
+        and range_24h <= SIDEWAYS_RANGE_MAX
+    )
+
+    # 1) 박스권 안정성 0~25: 24h 변동폭(60%) + 20봉 변동폭(40%), 좁을수록 높음
+    tight24 = clamp((SIDEWAYS_RANGE_MAX - range_24h) / 6.0, 0.0, 1.0)
+    tight20 = clamp((SIDEWAYS_RANGE_MAX - range_20h) / 6.0, 0.0, 1.0)
+    box = SIDEWAYS_W_BOX * (0.6 * tight24 + 0.4 * tight20)
+
+    # 2) BB 스퀴즈 0~20: 밴드폭 백분위(16) + 최근 12시간 대비 수축(4)
+    if bb_pct is not None:
+        sq = 16.0 * clamp((0.5 - bb_pct) / 0.4, 0.0, 1.0)
+    else:
+        sq = 4.0
+    sq += 4.0 * clamp((1.0 - squeeze_ratio) / 0.2, 0.0, 1.0)
+    sq = min(SIDEWAYS_W_SQUEEZE, sq)
+
+    # 3) 거래량 점진 유입 0~20: 1.2~3.5배 구간 최고, 6배 초과 분출은 낮게
+    if 1.2 <= volx <= 2.2:
+        vq = 14.0 + 6.0 * clamp((volx - 1.2) / 1.0, 0.0, 1.0)
+    elif 2.2 < volx <= 3.5:
+        vq = 20.0 - 4.0 * clamp((volx - 2.2) / 1.3, 0.0, 1.0)
+    elif 3.5 < volx <= 6.0:
+        vq = 16.0 - 10.0 * clamp((volx - 3.5) / 2.5, 0.0, 1.0)
+    elif 6.0 < volx <= 10.0:
+        vq = 6.0 - 6.0 * clamp((volx - 6.0) / 4.0, 0.0, 1.0)
+    elif 0.8 <= volx < 1.2:
+        vq = 14.0 * clamp((volx - 0.8) / 0.4, 0.0, 1.0)
+    else:
+        vq = 0.0
+    vq = min(SIDEWAYS_W_VOLUME, vq)
+
+    # 4) 이평·MACD 수렴 및 전환 신호 0~17
+    tr = 0.0
+    if ema_spread_pct is not None:
+        tr += 6.0 * clamp((3.5 - ema_spread_pct) / 2.5, 0.0, 1.0)  # 3.5% 이상 흩어짐→0, 1% 이하→6
+    if hist is not None and hist < 0 and hist_rising:
+        tr += 4.0
+        if hist_rising2:
+            tr += 2.0
+    elif macd_state == "cross_up":
+        tr += 6.0
+    elif macd_state == "golden":
+        tr += 4.0
+    elif macd_state == "bull":
+        tr += 3.0
+    if cross_soon:
+        tr += 3.0
+    elif ema_above and ind.get("ema5_rising"):
+        tr += 2.0
+    if rsi is not None:
+        if 40.0 <= rsi <= 60.0:
+            tr += 3.0 if rsi_delta > 0 else 1.5
+        elif 60.0 < rsi <= 65.0 and rsi_delta > 0:
+            tr += 1.5
+        elif 30.0 <= rsi < 40.0 and rsi_delta > 0:
+            tr += 2.0
+    tr = min(SIDEWAYS_W_TREND, tr)
+
+    # 5) 과거 급등 직전 패턴 유사도 0~12 (60분봉 급등 리더 + 3개월 일봉 사례)
+    pt = 0.0
+    if sim is not None:
+        pt += 6.0 * clamp((sim - 45.0) / 40.0, 0.0, 1.0)
+    if sim3 is not None:
+        pt += 6.0 * clamp((sim3 - 45.0) / 40.0, 0.0, 1.0)
+    pt = min(SIDEWAYS_W_PATTERN, pt)
+
+    # 6) 유동성 0~6
+    if value >= 1e10:
+        liq = 6.0
+    elif value >= 3e9:
+        liq = 5.0
+    elif value >= 1e9:
+        liq = 4.0
+    elif value >= SIDEWAYS_MIN_VALUE:
+        liq = 3.0
+    else:
+        liq = 0.0
+
+    # 감점: 전일 등락률이 ±3%를 넘어 필터 경계(±3.5%)에 가깝거나 변동폭·거래량이 경계일 때
+    over = 0.0
+    if abs(chg) > 3.0:
+        over += (abs(chg) - 3.0) * 4.0
+    if range_24h > 7.0:
+        over += (range_24h - 7.0) * 3.0
+    if volx > 6.0:
+        over += (volx - 6.0) * 1.5
+
+    comp = {
+        "box": round(box, 1),
+        "squeeze": round(sq, 1),
+        "volume": round(vq, 1),
+        "convergence": round(tr, 1),
+        "pattern": round(pt, 1),
+        "liquidity": round(liq, 1),
+        "over": round(over, 1),
+    }
+    score = round(clamp(box + sq + vq + tr + pt + liq - over, 0.0, 100.0), 1) if is_sideways else 0.0
+
+    box_low = price_round(l24)
+    box_high = price_round(h24)
+    box_pos = round(clamp((price - l24) / (h24 - l24) * 100.0, 0.0, 100.0), 1) if h24 > l24 else 50.0
+
+    options = [
+        (sq / SIDEWAYS_W_SQUEEZE, "BB 스퀴즈 응축"),
+        (vq / SIDEWAYS_W_VOLUME, "거래량 점진 유입"),
+        (tr / SIDEWAYS_W_TREND, "이평·MACD 수렴"),
+        (pt / SIDEWAYS_W_PATTERN, "급등 전 패턴 유사"),
+        (box / SIDEWAYS_W_BOX, "조용한 박스권"),
+    ]
+    stage = max(options, key=lambda x: x[0])[1] if is_sideways else None
+    if not is_sideways:
+        badge = None
+    elif score >= 72:
+        badge = "매집 유력"
+    elif score >= 62:
+        badge = "매집 포착"
+    elif score >= 52:
+        badge = "횡보 응축"
+    else:
+        badge = "박스권 관찰"
+
+    tags = []
+    if is_sideways:
+        signals = []
+        if bb_pct is not None and bb_pct <= 0.3:
+            signals.append((sq, f"BB 밴드폭 하위 {max(1, round(bb_pct * 100))}% 스퀴즈"))
+        elif squeeze_ratio <= 0.88:
+            signals.append((sq + 1.0, f"BB 밴드폭 최근 12시간 대비 {(1.0 - squeeze_ratio) * 100:.0f}% 수축"))
+        if 1.2 <= volx <= 3.5:
+            signals.append((vq + 2.0, f"거래량 {volx:.1f}배 점진 유입"))
+        elif 1.0 < volx < 1.2:
+            signals.append((vq, f"거래량 {volx:.1f}배 소폭 증가"))
+        elif volx > 3.5:
+            signals.append((vq, f"거래량 {volx:.1f}배 — 분출 조짐 주의"))
+        if hist is not None and hist < 0 and hist_rising:
+            signals.append((tr + 1.0, "MACD 하락 모멘텀 둔화"))
+        elif macd_state == "cross_up":
+            signals.append((tr + 1.0, "MACD 골든크로스 발생"))
+        elif macd_state == "golden":
+            signals.append((tr, "MACD 양전세 유지"))
+        if cross_soon:
+            signals.append((tr + 1.0, "EMA 5·20 골든크로스 임박"))
+        if ema_spread_pct is not None and ema_spread_pct <= 2.0:
+            signals.append((tr, f"EMA 5·20·60 {ema_spread_pct:.1f}% 수렴"))
+        if rsi is not None and 40.0 <= rsi <= 60.0 and rsi_delta > 0:
+            signals.append((tr + 2.0, f"RSI {rsi:.1f} 중립권 상승 전환"))
+        if sim3 is not None and sim3 >= 55 and p3 and p3.get("ref_name"):
+            signals.append((pt + 2.0, f"3개월 급등 사례와 {sim3}% 유사"))
+        if sim is not None and sim >= 55 and pm and pm.get("leader_name"):
+            signals.append((pt + 2.0, f"{pm['leader_name']} 급등 직전과 {sim}% 유사"))
+        if range_24h <= 4.0:
+            signals.append((box + 2.0, f"24h 변동폭 {range_24h:.1f}%의 좁은 박스"))
+        signals.sort(key=lambda x: -x[0])
+        for _, text in signals:
+            if len(tags) >= 2:
+                break
+            if text not in tags:
+                tags.append(text)
+        tags = [f"박스 변동폭 {range_24h:.1f}% · 전일 {chg:+.1f}%"] + tags
+        if len(tags) < 3:
+            tags.append(f"24h 거래대금 {won_short(value)}원")
+        tags = tags[:3]
+
+    return {
+        "is_sideways": bool(is_sideways),
+        "range_24h_pct": round(range_24h, 2),
+        "range_20h_pct": round(range_20h, 2),
+        "sideways_score": score,
+        "box_low": box_low,
+        "box_high": box_high,
+        "box_pos_pct": box_pos,
+        "stage": stage,
+        "badge": badge,
+        "tags": tags,
+        "rsi": round(rsi, 1) if rsi is not None else None,
+        "bb_percent": round(bb, 3) if bb is not None else None,
+        "bb_width_pctile": round(bb_pct, 2) if bb_pct is not None else None,
+        "squeeze_ratio": round(squeeze_ratio, 3),
+        "vol_mult_3h": round(volx, 2),
+        "ema_spread_pct": round(ema_spread_pct, 2) if ema_spread_pct is not None else None,
+        "components": comp,
+    }
+
+
 def build_recommendations(analyzed, ticker):
     """오르기 전(선취매) TOP 3, 차선 후보(watch), 제외된 이미 오른 종목 기록을 만든다."""
     rows = []
@@ -2461,6 +2759,7 @@ def build_recommendations(analyzed, ticker):
         pm["recommend_rank"] = rank if tier == "strict" else None
         pm["pick_badge"] = badge
         pm["tier"] = tier
+        sw = det.get("sideways") or {}
         item = {
             "rank": rank,
             "tier": tier,
@@ -2470,6 +2769,11 @@ def build_recommendations(analyzed, ticker):
             "badge": badge,
             "stage": m["stage"],
             "pick_score": m["pre"],
+            "is_sideways": bool(sw.get("is_sideways")),
+            "range_24h_pct": sw.get("range_24h_pct"),
+            "sideways_score": sw.get("sideways_score"),
+            "box_low": sw.get("box_low"),
+            "box_high": sw.get("box_high"),
             "already_pumped": bool(m["already_pumped"]),
             "reason_tags": m["reason_tags"],
             "price": det["price"],
@@ -2576,8 +2880,8 @@ def build_recommendations(analyzed, ticker):
             f"부족한 {PRE_TOP_N - len(recs)}자리는 이미 오른 종목으로 채우지 않았습니다."
         )
     rec_meta = {
-        "version": "presurge-v1",
-        "criteria": "전일 -8%~+8% · 3시간 +4.5% 미만 · 6시간 +6.5% 미만 · RSI 65 미만 · BB %B 0.88 미만 · 급등 리더 제외 · 24h 거래대금 5억 이상",
+        "version": "presurge-v2",
+        "criteria": "전일 -8%~+8% · 3시간 +4.5% 미만 · 6시간 +6.5% 미만 · RSI 65 미만 · BB %B 0.88 미만 · 급등 리더 제외 · 24h 거래대금 5억 이상 · 횡보 박스권 매집 가점(최대 6점)",
         "strict_count": len(recs),
         "strict_target": PRE_TOP_N,
         "watch_count": len(watch_items),
@@ -2672,6 +2976,47 @@ def select_candidates(ticker, markets):
         if s not in sel:
             sel.append(s)
     return sel
+
+
+def _range_pct(high, low):
+    """(고가 - 저가) / 저가 * 100 — 박스권 변동폭을 %로 돌려준다."""
+    try:
+        high = float(high or 0)
+        low = float(low or 0)
+    except (TypeError, ValueError):
+        return None
+    if high <= 0 or low <= 0 or high < low:
+        return None
+    return (high - low) / low * 100.0
+
+
+def select_sideways_pool(ticker, markets, exclude=None):
+    """ALL_KRW 티커 단계에서 횡보(박스권) 후보 풀을 따로 뽑는다.
+
+    기존 후보 풀(거래대금 상위·급등·조용한 종목)에 들지 않은 종목 중에서
+    스테이블코인·24h 거래대금 3억 미만·전일 |±3.5%| 초과·24h 변동폭 8% 초과를
+    걸러 내고, 변동폭이 좁고 등락이 작으며 유동성이 큰 순으로 상위 N개를 고른다.
+    """
+    valid = {m["symbol"] for m in markets}
+    exclude = exclude or set()
+    pool = []
+    for s, r in ticker.items():
+        if s not in valid or s in exclude or s in STABLE_SYMBOLS:
+            continue
+        if r["value_24h"] < SIDEWAYS_MIN_VALUE:
+            continue
+        chg = r["change_24h"]
+        if abs(chg) > SIDEWAYS_CHG_MAX:
+            continue
+        rng = _range_pct(r.get("high_24h"), r.get("low_24h"))
+        if rng is None or rng > SIDEWAYS_RANGE_MAX:
+            continue
+        tight = 50.0 * clamp((SIDEWAYS_RANGE_MAX - rng) / 6.0, 0.0, 1.0)
+        calm = 30.0 * clamp((SIDEWAYS_CHG_MAX - abs(chg)) / SIDEWAYS_CHG_MAX, 0.0, 1.0)
+        liq = 20.0 * clamp(math.log10(max(r["value_24h"] / SIDEWAYS_MIN_VALUE, 1.0)) / 3.0, 0.0, 1.0)
+        pool.append((tight + calm + liq, s))
+    pool.sort(key=lambda x: (-x[0], -ticker[x[1]]["value_24h"]))
+    return [s for _, s in pool[:SIDEWAYS_POOL_N]]
 
 
 def analyze_symbol(sym, t, name, english_name, fng, value_rank):
@@ -2820,6 +3165,9 @@ def build_scan():
     market_summary, value_rank, names = build_market_summary(ticker, fng, markets)
     mk_map = {m["symbol"]: m for m in markets}
     sel = select_candidates(ticker, markets)
+    # 횡보(박스권) 전용 후보 풀을 따로 뽑아 기존 후보 풀에 더해 분석한다.
+    sideways_pool = select_sideways_pool(ticker, markets, exclude=set(sel))
+    sel = sel + sideways_pool
 
     # 3-month surge library: cached 6h; on a miss it is built alongside the candle fetch
     lib3m_pool = ThreadPoolExecutor(max_workers=1)
@@ -2987,29 +3335,28 @@ def build_scan():
         if cur_d_win is not None:
             p3 = match_3m_for_window(cur_d_win, sym, det["name"], lib3m)
         det["pattern_3m"] = p3
+        # 횡보 매집 판정 — is_leader·pattern_match·pattern_3m가 모두 정해진 뒤 계산한다.
+        try:
+            det["sideways"] = _sideways_metrics(det, ticker[sym])
+        except Exception:
+            det["sideways"] = {"is_sideways": False, "sideways_score": 0.0}
 
         # public candidate row for /api/load (목록에서는 쓰지 않는 시리즈·신호 상세는 빼서 응답을 가볍게 유지)
         sc = det["scores"]
         pm_public = None
         if pm is not None:
+            # 목록 행에서 쓰는 필드만(상세는 /api/coin/<sym>이 전체를 내려준다)
             pm_public = {
-                "leader_symbol": pm["leader_symbol"],
                 "leader_name": pm["leader_name"],
-                "leader_gain_24h": pm["leader_gain_24h"],
-                "leader_gain_7d": pm["leader_gain_7d"],
                 "similarity": pm["similarity"],
-                "label": pm["label"],
             }
         p3_public = None
         if p3 is not None:
+            # 목록 배지·정렬에 쓰는 필드만(상세는 /api/coin/<sym>이 전체를 내려준다)
             p3_public = {
-                "ref_symbol": p3.get("ref_symbol"),
                 "ref_name": p3.get("ref_name"),
-                "surge_date": p3.get("surge_date"),
-                "surge_date_label": p3.get("surge_date_label"),
                 "surge_month": p3.get("surge_month"),
                 "surge_pct": p3.get("surge_pct"),
-                "surge_days": p3.get("surge_days"),
                 "pattern_type": p3.get("pattern_type"),
                 "similarity": p3.get("similarity"),
             }
@@ -3023,7 +3370,12 @@ def build_scan():
                 "value_24h": det["value_24h"],
                 "value_short": won_short(det["value_24h"]),
                 "value_rank": det["value_rank"],
-                "scores": sc,
+                "scores": {
+                    "total": sc.get("total"),
+                    "grade": sc.get("grade"),
+                    "volume": sc.get("volume"),
+                    "momentum": sc.get("momentum"),
+                },
                 "gain_7d": det["gain_7d"],
                 "rsi": det["indicators"]["rsi"],
                 "vol_mult": det["indicators"]["vol_mult"],
@@ -3034,6 +3386,11 @@ def build_scan():
                 "is_leader": sym in leader_syms,
                 "pattern_match": pm_public,
                 "pattern_3m": p3_public,
+                "is_sideways": bool((det.get("sideways") or {}).get("is_sideways")),
+                "range_24h_pct": (det.get("sideways") or {}).get("range_24h_pct"),
+                "sideways_score": (det.get("sideways") or {}).get("sideways_score"),
+                "box_low": (det.get("sideways") or {}).get("box_low"),
+                "box_high": (det.get("sideways") or {}).get("box_high"),
             }
         )
         # cache the full detail so /api/coin/<sym> answers quickly within TTL
@@ -3076,6 +3433,47 @@ def build_scan():
             }
         )
 
+    # ---- 횡보 매집 상위 종목(컴팩트 요약)
+    sideways_dets = [det for det in analyzed if (det.get("sideways") or {}).get("is_sideways")]
+    sideways_dets.sort(
+        key=lambda d: (-(d["sideways"].get("sideways_score") or 0.0), -(d.get("value_24h") or 0.0))
+    )
+    sideways_picks = []
+    for i, det in enumerate(sideways_dets[:SIDEWAYS_PICK_N]):
+        sw = det["sideways"]
+        sideways_picks.append(
+            {
+                "rank": i + 1,
+                "symbol": det["symbol"],
+                "name": det["name"],
+                "price": det["price"],
+                "change_24h": det["change_24h"],
+                "sideways_score": sw["sideways_score"],
+                "badge": sw.get("badge"),
+                "stage": sw.get("stage"),
+                "range_24h_pct": sw["range_24h_pct"],
+                "range_20h_pct": sw["range_20h_pct"],
+                "box_low": sw["box_low"],
+                "box_high": sw["box_high"],
+                "box_pos_pct": sw["box_pos_pct"],
+                "rsi": sw.get("rsi"),
+                "bb_percent": sw.get("bb_percent"),
+                "bb_width_pctile": sw.get("bb_width_pctile"),
+                "vol_mult_3h": sw.get("vol_mult_3h"),
+                "value_short": won_short(det["value_24h"]),
+                "high_24h": det.get("high_24h"),
+                "low_24h": det.get("low_24h"),
+                "tags": sw.get("tags") or [],
+            }
+        )
+    sideways_meta = {
+        "version": "sideways-v1",
+        "criteria": "전일대비 ±3.5% 이내 · 24h 박스권 변동폭 8% 이하 · 60분봉 20봉 변동폭·볼린저 밴드폭 압축 · 급등 리더·스테이블코인 제외 · 24h 거래대금 3억 원 이상",
+        "count": len(sideways_picks),
+        "pool_size": len(sideways_pool),
+        "sideways_candidates": len(sideways_dets),
+    }
+
     payload = {
         "updated_at": now_ts,
         "updated_label": datetime.fromtimestamp(now_ts, KST).strftime("%m/%d %H:%M"),
@@ -3085,6 +3483,8 @@ def build_scan():
         "recommendations": recommendations,
         "watch_recommendations": watch_recommendations,
         "rec_meta": rec_meta,
+        "sideways_picks": sideways_picks,
+        "sideways_meta": sideways_meta,
         "leaders": public_leaders,
         "leaders_3m": public_leaders_3m(lib3m),
         "leaders_3m_meta": leaders_3m_meta(lib3m),
@@ -3095,6 +3495,7 @@ def build_scan():
             "leaders_3m": len(public_leaders_3m(lib3m)),
             "recommendations": len(recommendations),
             "watch_recommendations": len(watch_recommendations),
+            "sideways": len(sideways_picks),
         },
     }
     cache_set(SCAN_KEY, payload)
@@ -3141,6 +3542,12 @@ def finalize_detail(det, leaders=None):
         "daily": daily_chart,
         "pattern_match": pm,
         "pattern_3m": det.get("pattern_3m"),
+        "is_sideways": bool((det.get("sideways") or {}).get("is_sideways")),
+        "range_24h_pct": (det.get("sideways") or {}).get("range_24h_pct"),
+        "sideways_score": (det.get("sideways") or {}).get("sideways_score"),
+        "box_low": (det.get("sideways") or {}).get("box_low"),
+        "box_high": (det.get("sideways") or {}).get("box_high"),
+        "sideways": det.get("sideways"),
         "is_leader": bool(det.get("is_leader")),
         "updating": False,
     }
@@ -3149,7 +3556,7 @@ def finalize_detail(det, leaders=None):
 def get_scan(force=False):
     if not force:
         cached, _ = cache_get(SCAN_KEY, SCAN_TTL)
-        if cached and "recommendations" in cached and "rec_meta" in cached and "leaders_3m" in cached:
+        if cached and "recommendations" in cached and "rec_meta" in cached and "leaders_3m" in cached and "sideways_picks" in cached:
             return cached
     try:
         return build_scan()
@@ -3179,11 +3586,13 @@ def get_scan(force=False):
             "recommendations": [],
             "watch_recommendations": [],
             "rec_meta": None,
+            "sideways_picks": [],
+            "sideways_meta": None,
             "leaders": [],
             "leaders_3m": [],
             "leaders_3m_meta": leaders_3m_meta(None),
             "candidates": [],
-            "counts": {"candidates": 0, "leaders": 0, "leaders_3m": 0, "recommendations": 0},
+            "counts": {"candidates": 0, "leaders": 0, "leaders_3m": 0, "recommendations": 0, "sideways": 0},
         }
 
 
@@ -3322,6 +3731,10 @@ def api_coin(symbol):
         det["pattern_3m"] = match_3m_for_window(det.get("_cur_d_win"), sym, det["name"], lib3m)
     except Exception:
         det["pattern_3m"] = None
+    try:
+        det["sideways"] = _sideways_metrics(det, t)
+    except Exception:
+        det["sideways"] = None
     payload = finalize_detail(det)
     try:
         live_ticker, _ = get_live_ticker()

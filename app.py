@@ -42,6 +42,7 @@ TICKER_URL = "https://api.bithumb.com/public/ticker/ALL_KRW"
 MARKET_URL = "https://api.bithumb.com/v1/market/all?market=KRW"
 FNG_URL = "https://api.alternative.me/fng/?limit=2"
 HOUR_URL = "https://api.bithumb.com/v1/candles/minutes/60?market=KRW-{sym}&count={count}"
+MIN1_URL = "https://api.bithumb.com/v1/candles/minutes/1?market=KRW-{sym}&count={count}"
 DAY_URL = "https://api.bithumb.com/v1/candles/days?market=KRW-{sym}&count={count}"
 
 HEADERS = {
@@ -55,13 +56,32 @@ TOP_GAINER_N = 8
 MIN_GAINER_VALUE = 1e8  # 1억 원: ignore dust coins in the 24h gainer pool
 QUIET_MIN_VALUE = 5e8  # 5억 원: 오르기 전 후보(조용한 유동성 종목) 최소 거래대금
 LEADER_MIN_VALUE = 5e8  # 5억 원: liquidity floor for a "surge leader"
-# ---- 횡보(박스권) 매집 후보 풀 ----
+# ---- 횡보(박스권) 매집 후보 풀 (v8: 저등락폭 강화) ----
 SIDEWAYS_MIN_VALUE = 3e8   # 3억 원: 횡보 후보 최소 24h 거래대금
-SIDEWAYS_POOL_N = 8        # 기존 후보 풀에 추가로 분석할 횡보 전용 종목 수
-SIDEWAYS_CHG_MAX = 3.5     # 전일대비 |등락률| ≤ 3.5%
-SIDEWAYS_RANGE_MAX = 8.0   # 24h 고가·저가 박스 변동폭 ≤ 8.0%
+SIDEWAYS_POOL_N = 10       # 기존 후보 풀에 추가로 분석할 횡보 전용 종목 수
+SIDEWAYS_CHG_MAX = 2.5     # 전일대비 |등락률| ≤ 2.5%
+SIDEWAYS_RANGE_MAX = 4.0   # 24h 고가·저가 박스 변동폭 ≤ 4.0% (저등락폭 핵심 기준)
+SIDEWAYS_RANGE_RELAX = 4.5 # 후보가 3개 미만일 때만 4.5% 이하까지 완화 표시
+SIDEWAYS_MIN_STRICT = 3    # 엄격 후보가 이보다 적으면 완화 기준을 섞어 표시
+SIDEWAYS_LOW_RANGE_BONUS = 4.0  # 4.0% 이하 저변동 박스 우선 가점
+SIDEWAYS_BROAD_CHG_MAX = 3.5    # 통합 추론 축3용 넓은 기준(기존 v7과 동일)
+SIDEWAYS_BROAD_RANGE_MAX = 8.0
 SIDEWAYS_BAR_N = 20        # 60분봉 최근 20봉 변동폭
 SIDEWAYS_PICK_N = 10       # /api/load sideways_picks 최대 개수
+# ---- 거래량 급증 상승(매수 거래량 가속도) 추천 기준 ----
+VOL_SURGE_MIN_VALUE = 3e8    # 24h 거래대금 3억 원 이상
+VOL_SURGE_POOL_N = 16        # 기존 후보에 없던 종목 중 추가로 1분봉을 훑을 종목 수
+VOL_SURGE_PICK_N = 10        # /api/load vol_surge_picks 최대 개수
+VOL_SURGE_META_VERSION = "vol-surge-v1"
+VOL_SURGE_CHG24_MAX = 12.0   # 전일대비 +12% 초과 = 이미 많이 올라 과열 제외
+VOL_SURGE_3H_MAX = 7.0       # 최근 3시간 +7% 초과 = 과열 제외
+VOL_SURGE_1M_CHG_MIN = -0.1  # 최근 10분 등락률 ≥ -0.1% (하락·매도 폭탄 제외)
+VOL_SURGE_3H_CHG_MIN = -0.1  # 최근 3시간 등락률 ≥ -0.1%
+VOL_SURGE_BUY_MIN = 55.0     # 양봉(종가≥시가) 거래대금 비중 ≥ 55% (1분 또는 1시간)
+VOL_SURGE_M1_RATIO_MIN = 1.3 # 최근 10분 평균 ÷ 직전 40분 평균 ≥ 1.3배
+VOL_SURGE_H1_RATIO_MIN = 1.3 # 최근 3시간 평균 ÷ 직전 18시간 평균 ≥ 1.3배
+VOL_SURGE_M1_BARS = 64       # 1분봉 요청 개수(마지막 미완성 봉 제외 후 60개 이상 사용)
+INTEGRATED_W_VOL = 8.0       # 통합 추론 매수 거래량 가속 보너스 최대 8점
 # ---- 바닥 이평수렴(일봉 7·14·30일선) 추천 기준 ----
 MA_BASE_MIN_DAYS = 30        # 일봉 최소 30개(30일선 계산에 필요)
 MA_BASE_LOOKBACK = 90        # 바닥 위치·고점 대비 낙폭을 계산할 최근 일봉 수
@@ -361,7 +381,7 @@ def apply_ticker_overlay(payload, ticker):
             r["box_high"] = price_round(t["high_24h"])
         return r
 
-    for key in ("candidates", "recommendations", "watch_recommendations", "top_picks", "leaders", "sideways_picks", "ma_base_picks"):
+    for key in ("candidates", "recommendations", "watch_recommendations", "top_picks", "leaders", "sideways_picks", "ma_base_picks", "vol_surge_picks"):
         if isinstance(out.get(key), list):
             out[key] = [patch(x) for x in out[key]]
     if "symbol" in out and "price" in out:
@@ -444,6 +464,8 @@ def get_fng(force=False):
 def fetch_candles(symbol, interval, days=None):
     if interval == "60":
         url = HOUR_URL.format(sym=symbol, count=HOUR_BARS)
+    elif interval == "1m":
+        url = MIN1_URL.format(sym=symbol, count=VOL_SURGE_M1_BARS)
     else:
         url = DAY_URL.format(sym=symbol, count=days or DAY_BARS)
     raw = fetch_json(url, timeout=8)
@@ -473,7 +495,10 @@ def drop_partial(candles, interval):
         dt = datetime.strptime(last["t"][:19], "%Y-%m-%dT%H:%M:%S")
     except Exception:
         return candles
-    if interval == "60":
+    if interval == "1m":
+        if last["t"][:16] == now.strftime("%Y-%m-%dT%H:%M"):
+            return candles[:-1]
+    elif interval == "60":
         if (dt.year, dt.month, dt.day, dt.hour) == (now.year, now.month, now.day, now.hour):
             return candles[:-1]
     else:
@@ -1861,9 +1886,9 @@ PRE_VOLX_BURST = 8.0      # 8배 초과는 이미 분출로 낮게 평가
 PRE_TOP_N = 3
 PRE_WATCH_N = 2
 
-SCAN_KEY = "scan_v6"
-DETAIL_KEY_PREFIX = "d_v6_"
-LEADER_FEATS_KEY = "leader_feats_v6"
+SCAN_KEY = "scan_v7"
+DETAIL_KEY_PREFIX = "d_v7_"
+LEADER_FEATS_KEY = "leader_feats_v7"
 
 
 def _legacy_pick_score(det, t):
@@ -2483,10 +2508,14 @@ SIDEWAYS_W_LIQUIDITY = 6.0
 def _sideways_metrics(det, t):
     """횡보(박스권) 매집 여부와 0~100 점수, 박스 하단·상단, 이유 태그를 계산한다.
 
-    판정: 스테이블코인·급등 리더 제외, 24h 거래대금 3억↑, 전일대비 |±3.5%| 이내,
-          24h 고가·저가 변동폭 8% 이하.
+    v8 저등락폭 강화 — 표시 기준: 스테이블코인·급등 리더 제외, 24h 거래대금 3억↑,
+          전일대비 |±2.5%| 이내, 24h 고가·저가 변동폭 4.0% 이하.
+          후보가 3개 미만이면 4.5% 이하까지 '완화' tier로 섞고, 4.0% 이하는 우선 가점·배지.
+          통합 추론 축3(횡보 매집)은 기존 넓은 기준(전일 ±3.5%, 변동폭 8% 이하)을
+          is_sideways_broad로 따로 유지한다.
     점수: 박스 안정성(25) + BB 스퀴즈(20) + 거래량 점진 유입(20) +
-          이평·MACD 수렴(17) + 과거 급등 직전 패턴 유사도(12) + 유동성(6) - 경계 감점.
+          이평·MACD 수렴(17) + 과거 급등 직전 패턴 유사도(12) + 유동성(6) +
+          4% 이하 저변동 가점(4) - 경계 감점.
     """
     ind = det.get("indicators") or {}
     inds = det.get("_inds") or {}
@@ -2546,18 +2575,41 @@ def _sideways_metrics(det, t):
     p3 = det.get("pattern_3m")
     sim3 = p3["similarity"] if p3 else None
 
-    is_sideways = (
+    base_ok = (
         sym not in STABLE_SYMBOLS
         and not is_leader
         and value >= SIDEWAYS_MIN_VALUE
+    )
+    # v8: 탭·목록 표시용 엄격 기준(변동폭 ≤ 4.0%, 전일 ±2.5%)
+    is_sideways = (
+        base_ok
         and abs(chg) <= SIDEWAYS_CHG_MAX
         and range_24h <= SIDEWAYS_RANGE_MAX
     )
+    # 후보가 3개 미만일 때만 섞는 완화 기준(변동폭 4.0~4.5%)
+    is_relaxed = (
+        base_ok
+        and abs(chg) <= SIDEWAYS_CHG_MAX
+        and SIDEWAYS_RANGE_MAX < range_24h <= SIDEWAYS_RANGE_RELAX
+    )
+    # 통합 추론 축3·기존 호환용 넓은 기준(전일 ±3.5%, 변동폭 8% 이하)
+    is_broad = (
+        base_ok
+        and abs(chg) <= SIDEWAYS_BROAD_CHG_MAX
+        and range_24h <= SIDEWAYS_BROAD_RANGE_MAX
+    )
+    scored = is_sideways or is_relaxed or is_broad
 
     # 1) 박스권 안정성 0~25: 24h 변동폭(60%) + 20봉 변동폭(40%), 좁을수록 높음
-    tight24 = clamp((SIDEWAYS_RANGE_MAX - range_24h) / 6.0, 0.0, 1.0)
-    tight20 = clamp((SIDEWAYS_RANGE_MAX - range_20h) / 6.0, 0.0, 1.0)
+    tight24 = clamp((SIDEWAYS_BROAD_RANGE_MAX - range_24h) / 6.0, 0.0, 1.0)
+    tight20 = clamp((SIDEWAYS_BROAD_RANGE_MAX - range_20h) / 6.0, 0.0, 1.0)
     box = SIDEWAYS_W_BOX * (0.6 * tight24 + 0.4 * tight20)
+    # 4.0% 이하 저변동 박스 우선 가점(최대 +4)
+    low_range_bonus = (
+        SIDEWAYS_LOW_RANGE_BONUS
+        if (base_ok and abs(chg) <= SIDEWAYS_CHG_MAX and range_24h <= SIDEWAYS_RANGE_MAX)
+        else 0.0
+    )
 
     # 2) BB 스퀴즈 0~20: 밴드폭 백분위(16) + 최근 12시간 대비 수축(4)
     if bb_pct is not None:
@@ -2629,12 +2681,12 @@ def _sideways_metrics(det, t):
     else:
         liq = 0.0
 
-    # 감점: 전일 등락률이 ±3%를 넘어 필터 경계(±3.5%)에 가깝거나 변동폭·거래량이 경계일 때
+    # 감점: 전일 등락률이 ±2.5%를 넘어 필터 경계에 가깝거나 변동폭·거래량이 경계일 때
     over = 0.0
-    if abs(chg) > 3.0:
-        over += (abs(chg) - 3.0) * 4.0
-    if range_24h > 7.0:
-        over += (range_24h - 7.0) * 3.0
+    if abs(chg) > SIDEWAYS_CHG_MAX:
+        over += (abs(chg) - SIDEWAYS_CHG_MAX) * 4.0
+    if range_24h > SIDEWAYS_RANGE_MAX:
+        over += (range_24h - SIDEWAYS_RANGE_MAX) * 3.0
     if volx > 6.0:
         over += (volx - 6.0) * 1.5
 
@@ -2645,9 +2697,10 @@ def _sideways_metrics(det, t):
         "convergence": round(tr, 1),
         "pattern": round(pt, 1),
         "liquidity": round(liq, 1),
+        "low_range": round(low_range_bonus, 1),
         "over": round(over, 1),
     }
-    score = round(clamp(box + sq + vq + tr + pt + liq - over, 0.0, 100.0), 1) if is_sideways else 0.0
+    score = round(clamp(box + sq + vq + tr + pt + liq + low_range_bonus - over, 0.0, 100.0), 1) if scored else 0.0
 
     box_low = price_round(l24)
     box_high = price_round(h24)
@@ -2660,20 +2713,27 @@ def _sideways_metrics(det, t):
         (pt / SIDEWAYS_W_PATTERN, "급등 전 패턴 유사"),
         (box / SIDEWAYS_W_BOX, "조용한 박스권"),
     ]
-    stage = max(options, key=lambda x: x[0])[1] if is_sideways else None
-    if not is_sideways:
+    if low_range_bonus > 0:
+        options.append((1.01, "저변동폭 박스권"))
+    stage = max(options, key=lambda x: x[0])[1] if scored else None
+    if not scored:
         badge = None
-    elif score >= 72:
-        badge = "매집 유력"
-    elif score >= 62:
-        badge = "매집 포착"
-    elif score >= 52:
-        badge = "횡보 응축"
+    elif is_sideways:
+        if score >= 72:
+            badge = "저변동 매집 유력"
+        elif score >= 62:
+            badge = "매집 포착"
+        elif score >= 52:
+            badge = "횡보 응축"
+        else:
+            badge = "박스권 관찰"
+    elif is_relaxed:
+        badge = "완화 기준 포착"
     else:
         badge = "박스권 관찰"
 
     tags = []
-    if is_sideways:
+    if is_sideways or is_relaxed:
         signals = []
         if bb_pct is not None and bb_pct <= 0.3:
             signals.append((sq, f"BB 밴드폭 하위 {max(1, round(bb_pct * 100))}% 스퀴즈"))
@@ -2701,8 +2761,10 @@ def _sideways_metrics(det, t):
             signals.append((pt + 2.0, f"3개월 급등 사례와 {sim3}% 유사"))
         if sim is not None and sim >= 55 and pm and pm.get("leader_name"):
             signals.append((pt + 2.0, f"{pm['leader_name']} 급등 직전과 {sim}% 유사"))
-        if range_24h <= 4.0:
-            signals.append((box + 2.0, f"24h 변동폭 {range_24h:.1f}%의 좁은 박스"))
+        if is_relaxed:
+            signals.append((200.0, f"변동폭 {range_24h:.1f}% · 4.5% 이하 완화 기준"))
+        if range_24h <= SIDEWAYS_RANGE_MAX:
+            signals.append((box + 2.0, f"24h 변동폭 {range_24h:.1f}% 저변동 박스(4% 이하)"))
         signals.sort(key=lambda x: -x[0])
         for _, text in signals:
             if len(tags) >= 2:
@@ -2716,6 +2778,10 @@ def _sideways_metrics(det, t):
 
     return {
         "is_sideways": bool(is_sideways),
+        "is_sideways_relaxed": bool(is_relaxed),
+        "is_sideways_broad": bool(is_broad),
+        "tier": "strict" if is_sideways else ("relaxed" if is_relaxed else ("broad" if is_broad else None)),
+        "low_range": bool(low_range_bonus > 0),
         "range_24h_pct": round(range_24h, 2),
         "range_20h_pct": round(range_20h, 2),
         "sideways_score": score,
@@ -3026,7 +3092,7 @@ def _integrated_pillar_ma(mb):
 
 def _integrated_pillar_side(sw, chg24):
     """축3: 24h 박스권·안정성·조용한 거래대금 유입 기반 횡보 매집 (0~20)."""
-    if sw.get("is_sideways"):
+    if sw.get("is_sideways_broad") or sw.get("is_sideways"):
         return round(INTEGRATED_W_SIDE * clamp((sw.get("sideways_score") or 0.0) / 100.0, 0.0, 1.0), 1)
     rng = sw.get("range_24h_pct")
     if rng is None:
@@ -3151,6 +3217,14 @@ def _integrated_summary_line(det, t, m, mb, sw, inf):
     elif volx > INTEGRATED_VOLX_HI:
         clauses.append(f"최근 3시간 거래량이 평균의 {volx:.1f}배로 늘어난 상태이고")
 
+    # v8) 매수 거래량 가속 — 거래량 급증 상승 종목이면 추론 문장에 반영
+    vs = det.get("vol_surge") or {}
+    if vs.get("is_vol_surge") and len(clauses) < 4:
+        clauses.append(
+            f"최근 1분 거래대금이 직전 40분 평균의 {vs.get('m1_ratio')}배(1시간 {vs.get('h1_ratio')}배)로 "
+            f"늘며 양봉 비중 {vs.get('m1_buy_pct'):.0f}%로 매수 거래량이 가속 중이고"
+        )
+
     # 전환 신호는 자리가 남을 때만 한 줄 추가
     if len(clauses) < 4:
         if m.get("cross_soon"):
@@ -3253,7 +3327,7 @@ def _integrated_inference(det, t, m, levels=None):
     bp = mb.get("bottom_pos_pct")
     ok_ma = bool(bp is not None and bp <= MA_BASE_BOTTOM_PREF and mb.get("ma_state") in MA_OK_STATES)
     ok_pre = (m.get("pre") or 0.0) >= INTEGRATED_PRE_OK
-    ok_side = bool(sw.get("is_sideways"))
+    ok_side = bool(sw.get("is_sideways_broad") or sw.get("is_sideways") or sw.get("is_sideways_relaxed"))
     ok_pat = bool(
         (sim3 is not None and sim3 >= 60)
         or (sim is not None and sim >= 55)
@@ -3261,7 +3335,20 @@ def _integrated_inference(det, t, m, levels=None):
     )
     matched = int(ok_ma) + int(ok_pre) + int(ok_side) + int(ok_pat)
     bonus = 10.0 if matched == 4 else (5.0 if matched == 3 else 0.0)
-    score = round(clamp(pts_ma + pts_pre + pts_side + pts_pat + bonus, 0.0, 100.0), 1)
+
+    # v8: 매수 거래량 가속(거래량 급증 상승) 보너스 최대 8점 + 카드 칩
+    vs = det.get("vol_surge") or {}
+    vol_ok = bool(vs.get("is_vol_surge"))
+    vol_bonus = round(INTEGRATED_W_VOL * clamp((vs.get("vol_score") or 0.0) / 100.0, 0.0, 1.0), 1) if vol_ok else 0.0
+    vol_chip = None
+    if vol_ok:
+        vol_chip = {
+            "s": vol_bonus,
+            "m": INTEGRATED_W_VOL,
+            "l": f"매수 거래량 1분 {vs.get('m1_ratio')}배 · 1시간 {vs.get('h1_ratio')}배",
+            "d": f"가속 1분 {vs.get('m1_accel')}배 · 양봉 {vs.get('m1_buy_pct')}% · 10분 {vs.get('m1_chg'):+.1f}%",
+        }
+    score = round(clamp(pts_ma + pts_pre + pts_side + pts_pat + vol_bonus + bonus, 0.0, 100.0), 1)
 
     pillars = [
         {"k": "ma", "l": "바닥 이평", "s": pts_ma, "m": 30, "ok": ok_ma},
@@ -3274,6 +3361,8 @@ def _integrated_inference(det, t, m, levels=None):
         "score": score,
         "matched": matched,
         "bonus": bonus,
+        "vol_bonus": vol_bonus,
+        "vol_chip": vol_chip,
         "pillars": pillars,
     }
     inf["summary_line"] = _integrated_summary_line(det, t, m, mb, sw, inf)
@@ -3350,6 +3439,8 @@ def build_integrated_recommendations(analyzed, ticker):
             "change_24h": det["change_24h"],
             "value_short": won_short(det["value_24h"]),
             "pillars": inf["pillars"],
+            "vol_bonus": inf.get("vol_bonus", 0.0),
+            "vol_chip": inf.get("vol_chip"),
             "summary_line": inf["summary_line"],
             "risk_note": inf["risk_note"],
             "support_price": levels["support_price"],
@@ -3399,15 +3490,15 @@ def build_integrated_recommendations(analyzed, ticker):
         shortfall = f"통합 추론 통과 종목 {len(recs)}개 — 급등 완료·과열 종목으로 채우지 않았습니다."
 
     rec_meta = {
-        "version": "integrated-v1",
-        "criteria": "4개 축(바닥 이평 30 · BB 압축 30 · 횡보 매집 20 · 패턴·수급 20) + 동시 충족 가점(3개 +5 · 4개 +10) · 급등 완료/과열 제외",
+        "version": "integrated-v2",
+        "criteria": "4개 축(바닥 이평 30 · BB 압축 30 · 횡보 매집 20 · 패턴·수급 20) + 매수 거래량 가속 보너스(최대 8) + 동시 충족 가점(3개 +5 · 4개 +10) · 급등 완료/과열 제외",
         "top_n": len(recs),
         "target": INTEGRATED_TOP_N,
         "shortfall_note": shortfall,
     }
     inference_meta = {
-        "version": "integrated-v1",
-        "weights": {"ma": 30, "pre": 30, "side": 20, "pattern": 20},
+        "version": "integrated-v2",
+        "weights": {"ma": 30, "pre": 30, "side": 20, "pattern": 20, "vol": 8},
         "bonus": {"3": 5, "4": 10},
         "matched_dist": dist,
         "eligible": len(rows),
@@ -3509,8 +3600,8 @@ def select_sideways_pool(ticker, markets, exclude=None):
     """ALL_KRW 티커 단계에서 횡보(박스권) 후보 풀을 따로 뽑는다.
 
     기존 후보 풀(거래대금 상위·급등·조용한 종목)에 들지 않은 종목 중에서
-    스테이블코인·24h 거래대금 3억 미만·전일 |±3.5%| 초과·24h 변동폭 8% 초과를
-    걸러 내고, 변동폭이 좁고 등락이 작으며 유동성이 큰 순으로 상위 N개를 고른다.
+    스테이블코인·24h 거래대금 3억 미만·전일 |±2.5%| 초과·24h 변동폭 4.5% 초과를
+    걸러 내고, 변동폭이 좁고(4.0% 이하 우선) 등락이 작으며 유동성이 큰 순으로 상위 N개를 고른다.
     """
     valid = {m["symbol"] for m in markets}
     exclude = exclude or set()
@@ -3524,25 +3615,286 @@ def select_sideways_pool(ticker, markets, exclude=None):
         if abs(chg) > SIDEWAYS_CHG_MAX:
             continue
         rng = _range_pct(r.get("high_24h"), r.get("low_24h"))
-        if rng is None or rng > SIDEWAYS_RANGE_MAX:
+        if rng is None or rng > SIDEWAYS_RANGE_RELAX:
             continue
-        tight = 50.0 * clamp((SIDEWAYS_RANGE_MAX - rng) / 6.0, 0.0, 1.0)
+        tight = 50.0 * clamp((SIDEWAYS_RANGE_RELAX - rng) / 3.0, 0.0, 1.0)
+        strict_bonus = 8.0 if rng <= SIDEWAYS_RANGE_MAX else 0.0
         calm = 30.0 * clamp((SIDEWAYS_CHG_MAX - abs(chg)) / SIDEWAYS_CHG_MAX, 0.0, 1.0)
         liq = 20.0 * clamp(math.log10(max(r["value_24h"] / SIDEWAYS_MIN_VALUE, 1.0)) / 3.0, 0.0, 1.0)
-        pool.append((tight + calm + liq, s))
+        pool.append((tight + strict_bonus + calm + liq, s))
     pool.sort(key=lambda x: (-x[0], -ticker[x[1]]["value_24h"]))
     return [s for _, s in pool[:SIDEWAYS_POOL_N]]
+
+
+# ---- 거래량 급증 상승(매수 거래량 가속도) 판정·점수 ----
+
+
+def select_vol_surge_pool(ticker, markets, exclude=None):
+    """기존 스캔 후보 밖에서 거래량 급증 상승을 훑을 종목을 고른다.
+
+    24h 거래대금 3억↑, 전일대비 -1%~+12%(이미 급등 제외), 상승 흐름과 거래대금 순.
+    """
+    valid = {m["symbol"] for m in markets}
+    exclude = exclude or set()
+    pool = []
+    for s, r in ticker.items():
+        if s not in valid or s in exclude or s in STABLE_SYMBOLS:
+            continue
+        if r["value_24h"] < VOL_SURGE_MIN_VALUE:
+            continue
+        chg = r["change_24h"]
+        if chg < -1.0 or chg > VOL_SURGE_CHG24_MAX:
+            continue
+        score = 2.0 * clamp(chg, 0.0, VOL_SURGE_CHG24_MAX) + 2.0 * min(
+            math.log10(max(r["value_24h"] / 1e8, 1.0)), 3.0
+        )
+        pool.append((score, s))
+    pool.sort(key=lambda x: (-x[0], -ticker[x[1]]["value_24h"]))
+    return [s for _, s in pool[:VOL_SURGE_POOL_N]]
+
+
+def _candle_ts(c):
+    """'YYYY-MM-DDTHH:MM:SS' 문자열을 datetime으로 바꾼다."""
+    try:
+        return datetime.strptime(c["t"][:19], "%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        return None
+
+
+def _vol_metrics_1m(m1):
+    """완료 1분봉을 시각 기준 창으로 나눠 최근 10분 거래대금 배수·가속도·양봉 비중·등락률을 계산한다.
+
+    거래가 없어 빠진 분봉은 0원으로 보고 창의 분 수로 나눠 분당 평균을 낸다.
+    m1_ratio: 최근 10분 분당 평균 거래대금 ÷ 직전 40분 분당 평균
+    m1_accel: 최근 15분 평균 ÷ 직전 15분 평균
+    m1_buy_pct: 최근 10분 양봉(종가≥시가) 거래대금 비중 %
+    m1_chg: 최근 10분 등락률 %
+    """
+    bars = [( _candle_ts(c), c) for c in (m1 or [])]
+    bars = [(ts, c) for ts, c in bars if ts is not None]
+    if len(bars) < 10:
+        return None
+    end = bars[-1][0]
+    if (end - bars[0][0]).total_seconds() < 49 * 60:
+        return None
+    recent, base, late, early = [], [], [], []
+    ref = None
+    for ts, c in bars:
+        ago = (end - ts).total_seconds() / 60.0
+        if ago < 10.0:
+            recent.append(c)
+        elif ago < 50.0:
+            base.append(c)
+        if ago < 15.0:
+            late.append(c)
+        elif ago < 30.0:
+            early.append(c)
+        if ago >= 10.0:
+            ref = c["c"]
+    if not recent or ref is None or ref <= 0:
+        return None
+    recent_sum = sum(c["a"] for c in recent)
+    base_sum = sum(c["a"] for c in base)
+    late_sum = sum(c["a"] for c in late)
+    early_sum = sum(c["a"] for c in early)
+    a_recent = recent_sum / 10.0
+    a_base = base_sum / 40.0
+    a_late = late_sum / 15.0
+    a_early = early_sum / 15.0
+    buy = sum(c["a"] for c in recent if c["c"] >= c["o"])
+    return {
+        "ratio": (a_recent / a_base) if a_base > 0 else 0.0,
+        "accel": (a_late / a_early) if a_early > 0 else 0.0,
+        "buy_pct": (buy / recent_sum * 100.0) if recent_sum > 0 else 0.0,
+        "chg": ((recent[-1]["c"] / ref - 1.0) * 100.0) if ref > 0 else 0.0,
+        "krw_man": a_recent / 1e4,
+        "last_green": bool(recent[-1]["c"] >= recent[-1]["o"]),
+    }
+
+
+def _vol_metrics_1h(hourly):
+    """완료 60분봉을 시각 기준 창으로 나눠 최근 3시간 거래대금 배수·가속도·양봉 비중·등락률을 계산한다.
+
+    h1_ratio: 최근 3시간 시간당 평균 거래대금 ÷ 직전 18시간 시간당 평균
+    h1_accel: 최근 1시간 평균 ÷ 직전 2시간 평균
+    h1_buy_pct: 최근 3시간 양봉(종가≥시가) 거래대금 비중 %
+    h1_chg: 최근 3시간 등락률 %
+    """
+    bars = [( _candle_ts(c), c) for c in (hourly or [])]
+    bars = [(ts, c) for ts, c in bars if ts is not None]
+    if len(bars) < 10:
+        return None
+    end = bars[-1][0]
+    if (end - bars[0][0]).total_seconds() < 20 * 3600:
+        return None
+    recent, base, late, early = [], [], [], []
+    ref = None
+    for ts, c in bars:
+        ago = (end - ts).total_seconds() / 3600.0
+        if ago < 3.0:
+            recent.append(c)
+        elif ago < 21.0:
+            base.append(c)
+        if ago < 1.0:
+            late.append(c)
+        elif ago < 3.0:
+            early.append(c)
+        if ago >= 3.0:
+            ref = c["c"]
+    if not recent or ref is None or ref <= 0:
+        return None
+    recent_sum = sum(c["a"] for c in recent)
+    base_sum = sum(c["a"] for c in base)
+    late_sum = sum(c["a"] for c in late)
+    early_sum = sum(c["a"] for c in early)
+    a_recent = recent_sum / 3.0
+    a_base = base_sum / 18.0
+    a_late = late_sum / 1.0
+    a_early = early_sum / 2.0
+    buy = sum(c["a"] for c in recent if c["c"] >= c["o"])
+    return {
+        "ratio": (a_recent / a_base) if a_base > 0 else 0.0,
+        "accel": (a_late / a_early) if a_early > 0 else 0.0,
+        "buy_pct": (buy / recent_sum * 100.0) if recent_sum > 0 else 0.0,
+        "chg": ((recent[-1]["c"] / ref - 1.0) * 100.0) if ref > 0 else 0.0,
+        "krw_eok": a_recent / 1e8,
+    }
+
+
+def _vol_surge_metrics(sym, t, hourly, m1_all):
+    """거래량 급증 상승(매수 가속) 판정과 0~100 점수, 칩·태그용 지표를 계산한다.
+
+    하드 제외: 스테이블코인, 24h 거래대금 3억 미만, 최근 10분 또는 3시간 등락률
+              < -0.1%(하락·매도 폭탄), 최근 10분·3시간 모두 상승 아님,
+              양봉 매수 거래대금 비중 1분·1시간 모두 55% 미만,
+              1분·1시간 거래대금 배수 모두 1.3배 미만,
+              전일대비 +12% 초과 또는 최근 3시간 +7% 초과 과열.
+    점수: 거래대금 급증 강도 40(1분 24 + 1시간 16) + 가속도 20(1분 12 + 1시간 8) +
+          상승 전환 25(10분 12 + 3시간 10 + 현재 양봉 3) + 양봉 매수 비중 15 - 과열 감점.
+    """
+    chg24 = float(t.get("change_24h") or 0.0)
+    value = float(t.get("value_24h") or 0.0)
+    m1 = drop_partial(m1_all or [], "1m")
+    m1m = _vol_metrics_1m(m1)
+    h1m = _vol_metrics_1h(hourly or [])
+    reasons = []
+    if sym in STABLE_SYMBOLS:
+        reasons.append("스테이블코인")
+    if value < VOL_SURGE_MIN_VALUE:
+        reasons.append(f"24h 거래대금 {won_short(value)}원 (3억 미만)")
+    if m1m is None:
+        reasons.append("1분봉 50분 커버리지 미달")
+    if h1m is None:
+        reasons.append("60분봉 21개 미만")
+    if m1m is None or h1m is None:
+        return {"is_vol_surge": False, "eligible": False, "vol_score": 0.0, "reasons": reasons}
+
+    m1_ratio, m1_accel, m1_buy, m1_chg = m1m["ratio"], m1m["accel"], m1m["buy_pct"], m1m["chg"]
+    h1_ratio, h1_accel, h1_buy, h1_chg = h1m["ratio"], h1m["accel"], h1m["buy_pct"], h1m["chg"]
+
+    # ---- 하드 필터
+    if m1_chg < VOL_SURGE_1M_CHG_MIN or h1_chg < VOL_SURGE_3H_CHG_MIN:
+        reasons.append("최근 10분·3시간 하락(매도 우위 제외)")
+    if not (m1_chg > 0 or h1_chg > 0):
+        reasons.append("최근 10분·3시간 모두 상승 아님(보합·하락)")
+    if not (m1_buy >= VOL_SURGE_BUY_MIN or h1_buy >= VOL_SURGE_BUY_MIN):
+        reasons.append("양봉 매수 거래대금 비중 55% 미만")
+    if not (m1_ratio >= VOL_SURGE_M1_RATIO_MIN or h1_ratio >= VOL_SURGE_H1_RATIO_MIN):
+        reasons.append("거래대금 급증 배수 부족(1분·1시간 모두 1.3배 미만)")
+    if chg24 > VOL_SURGE_CHG24_MAX:
+        reasons.append(f"전일대비 {chg24:+.1f}% 과열 (+{VOL_SURGE_CHG24_MAX:.0f}% 초과)")
+    if h1_chg > VOL_SURGE_3H_MAX:
+        reasons.append(f"최근 3시간 {h1_chg:+.1f}% 과열 (+{VOL_SURGE_3H_MAX:.0f}% 초과)")
+    eligible = not reasons
+
+    # ---- 점수 구성
+    r1 = 24.0 * clamp((m1_ratio - 1.2) / 3.8, 0.0, 1.0)      # 1.2배 0점 → 5.0배 24점
+    r1h = 16.0 * clamp((h1_ratio - 1.2) / 2.8, 0.0, 1.0)     # 1.2배 0점 → 4.0배 16점
+    a1 = 12.0 * clamp((m1_accel - 1.0) / 1.5, 0.0, 1.0)      # 가속 1.0배 0점 → 2.5배 12점
+    a1h = 8.0 * clamp((h1_accel - 1.0) / 1.5, 0.0, 1.0)
+    p1 = 12.0 * clamp(m1_chg / 2.0, 0.0, 1.0)                # 10분 +2% 만점
+    ph = 10.0 * clamp(h1_chg / 4.0, 0.0, 1.0)                # 3시간 +4% 만점
+    pg = 3.0 if m1m["last_green"] else 0.0
+    b1 = 9.0 * clamp((m1_buy - 50.0) / 35.0, 0.0, 1.0)       # 양봉 비중 85% 만점
+    bh = 6.0 * clamp((h1_buy - 50.0) / 35.0, 0.0, 1.0)
+    over = 0.0
+    if chg24 > 8.0:
+        over += (chg24 - 8.0) * 2.0
+    if h1_chg > 5.0:
+        over += (h1_chg - 5.0) * 3.0
+    if m1_ratio < 1.0:
+        over += 4.0
+    score = round(clamp(r1 + r1h + a1 + a1h + p1 + ph + pg + b1 + bh - over, 0.0, 100.0), 1) if eligible else 0.0
+
+    if not eligible:
+        badge = None
+    elif score >= 75:
+        badge = "매수 가속"
+    elif score >= 60:
+        badge = "거래량 급증"
+    elif score >= 45:
+        badge = "매수 유입 초입"
+    else:
+        badge = "관찰"
+
+    stage_opts = [
+        (r1 / 24.0, "1분봉 거래량 급증"),
+        (r1h / 16.0, "1시간봉 거래량 급증"),
+        ((a1 + a1h) / 20.0, "거래량 가속 확대"),
+        ((p1 + ph + pg) / 25.0, "상승 전환·양봉 우위"),
+    ]
+    stage = max(stage_opts, key=lambda x: x[0])[1] if eligible else None
+
+    tags = [
+        f"1분 거래대금 {m1_ratio:.1f}배",
+        f"1시간 거래대금 {h1_ratio:.1f}배",
+        f"양봉 비중 1분 {m1_buy:.0f}% · 1시간 {h1_buy:.0f}%",
+    ] if eligible else []
+
+    return {
+        "is_vol_surge": bool(eligible),
+        "eligible": bool(eligible),
+        "vol_score": score,
+        "badge": badge,
+        "stage": stage,
+        "tags": tags,
+        "m1_ratio": round(m1_ratio, 2),
+        "m1_accel": round(m1_accel, 2),
+        "m1_buy_pct": round(m1_buy, 1),
+        "m1_chg": round(m1_chg, 2),
+        "h1_ratio": round(h1_ratio, 2),
+        "h1_accel": round(h1_accel, 2),
+        "h1_buy_pct": round(h1_buy, 1),
+        "h1_chg": round(h1_chg, 2),
+        "m1_krw_man": round(m1m["krw_man"], 1),
+        "h1_krw_eok": round(h1m["krw_eok"], 3),
+        "value_short": won_short(value),
+        "reasons": reasons,
+        "components": {
+            "m1_surge": round(r1, 1),
+            "h1_surge": round(r1h, 1),
+            "m1_accel": round(a1, 1),
+            "h1_accel": round(a1h, 1),
+            "rise": round(p1 + ph + pg, 1),
+            "buy": round(b1 + bh, 1),
+            "over": round(over, 1),
+        },
+    }
 
 
 def analyze_symbol(sym, t, name, english_name, fng, value_rank):
     """Full analysis from raw candles (not cached). Returns a detail dict."""
     hourly_all = fetch_candles(sym, "60")
     daily_all = fetch_candles(sym, "day")
+    try:
+        m1_all = fetch_candles(sym, "1m")
+    except Exception:
+        m1_all = []
     cache_set_many([(f"c_{sym}_60", hourly_all), (f"c_{sym}_day", daily_all)])
-    return analyze_with_candles(sym, t, name, english_name, fng, value_rank, hourly_all, daily_all)
+    return analyze_with_candles(sym, t, name, english_name, fng, value_rank, hourly_all, daily_all, m1_all)
 
 
-def analyze_with_candles(sym, t, name, english_name, fng, value_rank, hourly_all, daily_all):
+def analyze_with_candles(sym, t, name, english_name, fng, value_rank, hourly_all, daily_all, m1_all=None):
     hourly = drop_partial(hourly_all, "60")
     daily = drop_partial(daily_all, "day")
     inds = compute_indicators(hourly)
@@ -3624,7 +3976,13 @@ def analyze_with_candles(sym, t, name, english_name, fng, value_rank, hourly_all
         "_cur_win": cur_win,
         "_cur_d_win": cur_d_win,
         "_surge": surge,
+        "_m1": drop_partial(m1_all or [], "1m"),
     }
+    # v8: 거래량 급증 상승(매수 거래량 가속) 판정
+    try:
+        detail["vol_surge"] = _vol_surge_metrics(sym, t, hourly, m1_all or [])
+    except Exception:
+        detail["vol_surge"] = {"is_vol_surge": False, "eligible": False, "vol_score": 0.0}
     return detail
 
 
@@ -3683,27 +4041,51 @@ def build_scan():
     # 횡보(박스권) 전용 후보 풀을 따로 뽑아 기존 후보 풀에 더해 분석한다.
     sideways_pool = select_sideways_pool(ticker, markets, exclude=set(sel))
     sel = sel + sideways_pool
+    # 거래량 급증 상승 전용 풀: 기존 후보에 없는 종목도 1분봉까지 훑는다.
+    vol_pool = select_vol_surge_pool(ticker, markets, exclude=set(sel))
 
     # 3-month surge library: cached 6h; on a miss it is built alongside the candle fetch
     lib3m_pool = ThreadPoolExecutor(max_workers=1)
     lib3m_fut = lib3m_pool.submit(get_pattern_library_3m, ticker, markets)
 
-    # parallel candle fetch for candidates
+    # parallel candle fetch for candidates (+ 1분봉: 거래량 급증 상승 분석, + 거래량 전용 풀)
     candle_data = {}
+    m1_data = {}
+    vol_pool_data = {}
 
     def fetch_both(sym):
         h = fetch_candles(sym, "60")
         d = fetch_candles(sym, "day")
         return h, d
 
+    def fetch_m1(sym):
+        return fetch_candles(sym, "1m")
+
+    def fetch_vol_extra(sym):
+        return fetch_candles(sym, "60"), fetch_candles(sym, "1m")
+
     with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = {ex.submit(fetch_both, s): s for s in sel}
+        futs = {}
+        for s in sel:
+            futs[ex.submit(fetch_both, s)] = ("hd", s)
+            futs[ex.submit(fetch_m1, s)] = ("m1", s)
+        for s in vol_pool:
+            futs[ex.submit(fetch_vol_extra, s)] = ("extra", s)
         for fut in as_completed(futs):
-            sym = futs[fut]
+            kind, sym = futs[fut]
             try:
-                candle_data[sym] = fut.result()
+                res = fut.result()
             except Exception:
-                candle_data[sym] = (None, None)
+                res = None
+            if kind == "hd":
+                candle_data[sym] = res if res is not None else (None, None)
+            elif kind == "m1":
+                m1_data[sym] = res
+            else:
+                vol_pool_data[sym] = res if res is not None else (None, None)
+    for sym in vol_pool:
+        if sym not in vol_pool_data:
+            vol_pool_data[sym] = (None, None)
 
     try:
         lib3m = lib3m_fut.result(timeout=7)
@@ -3722,10 +4104,14 @@ def build_scan():
         cache_pairs.append((f"c_{sym}_day", d))
         m = mk_map.get(sym, {})
         try:
-            det = analyze_with_candles(sym, t, m.get("name") or sym, m.get("english_name") or "", fng, value_rank.get(sym, 999), h, d)
+            det = analyze_with_candles(sym, t, m.get("name") or sym, m.get("english_name") or "", fng, value_rank.get(sym, 999), h, d, m1_data.get(sym))
         except Exception:
             continue
         analyzed.append(det)
+    for sym in vol_pool:
+        pair = vol_pool_data.get(sym) or (None, None)
+        if pair and pair[0]:
+            cache_pairs.append((f"c_{sym}_60", pair[0]))
     if cache_pairs:
         cache_set_many(cache_pairs)
 
@@ -3963,13 +4349,25 @@ def build_scan():
             }
         )
 
-    # ---- 횡보 매집 상위 종목(컴팩트 요약)
-    sideways_dets = [det for det in analyzed if (det.get("sideways") or {}).get("is_sideways")]
-    sideways_dets.sort(
+    # ---- 횡보 매집 상위 종목(저등락폭: 24h 변동폭 ≤4.0% · 전일 ±2.5% 우선, 3개 미만이면 4.5%까지 완화 표시)
+    sw_strict = [det for det in analyzed if (det.get("sideways") or {}).get("is_sideways")]
+    sw_relaxed = [det for det in analyzed if (det.get("sideways") or {}).get("is_sideways_relaxed")]
+    sw_strict.sort(
         key=lambda d: (-(d["sideways"].get("sideways_score") or 0.0), -(d.get("value_24h") or 0.0))
     )
+    sw_relaxed.sort(
+        key=lambda d: (-(d["sideways"].get("sideways_score") or 0.0), -(d.get("value_24h") or 0.0))
+    )
+    sideways_dets = sw_strict[:SIDEWAYS_PICK_N]
+    relaxed_used = 0
+    if len(sideways_dets) < SIDEWAYS_MIN_STRICT:
+        for det in sw_relaxed:
+            if len(sideways_dets) >= SIDEWAYS_MIN_STRICT or len(sideways_dets) >= SIDEWAYS_PICK_N:
+                break
+            sideways_dets.append(det)
+            relaxed_used += 1
     sideways_picks = []
-    for i, det in enumerate(sideways_dets[:SIDEWAYS_PICK_N]):
+    for i, det in enumerate(sideways_dets):
         sw = det["sideways"]
         sideways_picks.append(
             {
@@ -3981,6 +4379,8 @@ def build_scan():
                 "sideways_score": sw["sideways_score"],
                 "badge": sw.get("badge"),
                 "stage": sw.get("stage"),
+                "tier": sw.get("tier"),
+                "low_range": bool(sw.get("low_range")),
                 "range_24h_pct": sw["range_24h_pct"],
                 "range_20h_pct": sw["range_20h_pct"],
                 "box_low": sw["box_low"],
@@ -3997,11 +4397,87 @@ def build_scan():
             }
         )
     sideways_meta = {
-        "version": "sideways-v1",
-        "criteria": "전일대비 ±3.5% 이내 · 24h 박스권 변동폭 8% 이하 · 60분봉 20봉 변동폭·볼린저 밴드폭 압축 · 급등 리더·스테이블코인 제외 · 24h 거래대금 3억 원 이상",
+        "version": "sideways-v2",
+        "criteria": "전일대비 ±2.5% 이내 · 24h 박스권 변동폭 4.0% 이하(후보 3개 미만 시 4.5% 이하 완화 표시) · 4.0% 이하 저변동 가점 +4 · 60분봉 20봉 변동폭·볼린저 밴드폭 압축 · 급등 리더·스테이블코인 제외 · 24h 거래대금 3억 원 이상",
         "count": len(sideways_picks),
         "pool_size": len(sideways_pool),
-        "sideways_candidates": len(sideways_dets),
+        "sideways_candidates": len(sw_strict),
+        "strict_count": len(sw_strict),
+        "relaxed_used": relaxed_used,
+    }
+
+    # ---- 거래량 급증 상승(매수 거래량 가속) 상위 종목
+    vol_rows = []
+    for det in analyzed:
+        vs = det.get("vol_surge") or {}
+        if vs.get("is_vol_surge"):
+            vol_rows.append(
+                (
+                    vs.get("vol_score") or 0.0,
+                    det.get("value_24h") or 0.0,
+                    det["symbol"],
+                    det["name"],
+                    det["price"],
+                    det["change_24h"],
+                    vs,
+                )
+            )
+    for sym in vol_pool:
+        t = ticker.get(sym)
+        pair = vol_pool_data.get(sym) or (None, None)
+        h, m1 = pair[0], pair[1]
+        if not t or not h or not m1:
+            continue
+        m = mk_map.get(sym, {})
+        try:
+            vs = _vol_surge_metrics(sym, t, drop_partial(h, "60"), m1)
+        except Exception:
+            continue
+        if vs.get("is_vol_surge"):
+            vol_rows.append(
+                (
+                    vs.get("vol_score") or 0.0,
+                    t.get("value_24h") or 0.0,
+                    sym,
+                    m.get("name") or sym,
+                    price_round(t["price"]),
+                    round(t["change_24h"], 2),
+                    vs,
+                )
+            )
+    vol_rows.sort(key=lambda r: (-r[0], -r[1]))
+    vol_surge_picks = []
+    for i, (score, _val, sym, name, price, chg, vs) in enumerate(vol_rows[:VOL_SURGE_PICK_N]):
+        vol_surge_picks.append(
+            {
+                "rank": i + 1,
+                "symbol": sym,
+                "name": name,
+                "price": price,
+                "change_24h": chg,
+                "vol_score": score,
+                "badge": vs.get("badge"),
+                "stage": vs.get("stage"),
+                "m1_ratio": vs.get("m1_ratio"),
+                "m1_accel": vs.get("m1_accel"),
+                "m1_buy_pct": vs.get("m1_buy_pct"),
+                "m1_chg": vs.get("m1_chg"),
+                "h1_ratio": vs.get("h1_ratio"),
+                "h1_accel": vs.get("h1_accel"),
+                "h1_buy_pct": vs.get("h1_buy_pct"),
+                "h1_chg": vs.get("h1_chg"),
+                "m1_krw_man": vs.get("m1_krw_man"),
+                "h1_krw_eok": vs.get("h1_krw_eok"),
+                "value_short": vs.get("value_short"),
+                "tags": vs.get("tags") or [],
+            }
+        )
+    vol_surge_meta = {
+        "version": VOL_SURGE_META_VERSION,
+        "criteria": "완료 1분봉·60분봉 기준 · 최근 10분·3시간 등락률 ≥ -0.1%이고 한쪽이라도 상승 · 양봉(종가≥시가) 거래대금 비중 1분 또는 1시간 ≥ 55% · 거래대금 배수(최근 10분÷직전 40분, 최근 3시간÷직전 18시간) 1.3배 이상 · 전일대비 +12%·최근 3시간 +7% 초과 과열 제외 · 24h 거래대금 3억 원 이상 · 스테이블코인 제외",
+        "count": len(vol_surge_picks),
+        "checked": len(analyzed) + len(vol_pool),
+        "matched": len(vol_rows),
     }
 
     # ---- 바닥 이평수렴 상위 종목(컴팩트 요약: /api/load 64KB 제한을 위해 짧은 필드명 사용)
@@ -4057,6 +4533,8 @@ def build_scan():
         "inference_meta": inference_meta,
         "sideways_picks": sideways_picks,
         "sideways_meta": sideways_meta,
+        "vol_surge_picks": vol_surge_picks,
+        "vol_surge_meta": vol_surge_meta,
         "ma_base_picks": ma_base_picks,
         "ma_base_meta": ma_base_meta,
         "leaders": public_leaders,
@@ -4070,6 +4548,7 @@ def build_scan():
             "recommendations": len(recommendations),
             "watch_recommendations": len(watch_recommendations),
             "sideways": len(sideways_picks),
+            "vol_surge": len(vol_surge_picks),
             "ma_base": len(ma_base_picks),
         },
     }
@@ -4124,6 +4603,7 @@ def finalize_detail(det, leaders=None):
         "box_high": (det.get("sideways") or {}).get("box_high"),
         "sideways": det.get("sideways"),
         "ma_base": det.get("ma_base"),
+        "vol_surge": det.get("vol_surge"),
         "inference": det.get("inference"),
         "is_leader": bool(det.get("is_leader")),
         "updating": False,
@@ -4133,7 +4613,7 @@ def finalize_detail(det, leaders=None):
 def get_scan(force=False):
     if not force:
         cached, _ = cache_get(SCAN_KEY, SCAN_TTL)
-        if cached and "recommendations" in cached and "rec_meta" in cached and "leaders_3m" in cached and "sideways_picks" in cached and "ma_base_picks" in cached and "inference_meta" in cached and "top_picks" in cached:
+        if cached and "recommendations" in cached and "rec_meta" in cached and "leaders_3m" in cached and "sideways_picks" in cached and "ma_base_picks" in cached and "inference_meta" in cached and "top_picks" in cached and "vol_surge_picks" in cached and "vol_surge_meta" in cached:
             return cached
     try:
         return build_scan()
@@ -4167,13 +4647,15 @@ def get_scan(force=False):
             "inference_meta": None,
             "sideways_picks": [],
             "sideways_meta": None,
+            "vol_surge_picks": [],
+            "vol_surge_meta": None,
             "ma_base_picks": [],
             "ma_base_meta": None,
             "leaders": [],
             "leaders_3m": [],
             "leaders_3m_meta": leaders_3m_meta(None),
             "candidates": [],
-            "counts": {"candidates": 0, "leaders": 0, "leaders_3m": 0, "recommendations": 0, "sideways": 0, "ma_base": 0},
+            "counts": {"candidates": 0, "leaders": 0, "leaders_3m": 0, "recommendations": 0, "sideways": 0, "vol_surge": 0, "ma_base": 0},
         }
 
 
@@ -4231,7 +4713,7 @@ def api_coin(symbol):
         return jsonify({"error": "잘못된 심볼입니다."}), 400
 
     cached, _ = cache_get(f"{DETAIL_KEY_PREFIX}{sym}", CANDLE_TTL)
-    if cached and "pattern_3m" in cached and "ma_base" in cached and "inference" in cached:
+    if cached and "pattern_3m" in cached and "ma_base" in cached and "inference" in cached and "vol_surge" in cached:
         try:
             live_ticker, _ = get_live_ticker()
             cached = apply_ticker_overlay(cached, live_ticker)

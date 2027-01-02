@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- integrated-v1: 4대 조건 통합 추론 추천 -->
+<!-- coin-radar v8: 거래량 급증 상승(매수 가속) + 저등락폭 횡보 매집 -->
 <html lang="ko" data-wide>
 <head>
 <meta charset="utf-8">
@@ -553,6 +553,24 @@
   .sw-banner:focus-visible { outline: 2px solid var(--key); outline-offset: 2px; }
   .sw-banner-k { font-size: 13.5px; font-weight: 800; color: var(--text); }
   .sw-banner-v { font-size: 12.5px; color: var(--quiet); line-height: 1.45; }
+  /* ---------- 거래량 급증 상승 (v8) ---------- */
+  .rec-stage[data-stage="저변동폭 박스권"] { color: var(--green); }
+  .rec-stage[data-stage="1분봉 거래량 급증"] { color: var(--amber); }
+  .rec-stage[data-stage="1시간봉 거래량 급증"] { color: var(--green); }
+  .rec-stage[data-stage="거래량 가속 확대"] { color: var(--violet); }
+  .rec-stage[data-stage="상승 전환·양봉 우위"] { color: var(--green); }
+  .volup-card .rec-level .v { font-size: 14px; line-height: 1.3; }
+  .volup-card .rec-level .s { line-height: 1.4; }
+  .volup-chip-row { display: flex; flex-direction: column; gap: 4px; }
+  .volup-chip {
+    display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-radius: 12px;
+    background: var(--card); box-shadow: inset 0 0 0 1.5px var(--green); font-size: 12px; min-width: 0;
+  }
+  .volup-chip .vk { font-weight: 800; color: var(--green); white-space: nowrap; flex-shrink: 0; }
+  .volup-chip .vl { color: var(--text); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .volup-chip .vs { margin-left: auto; font-size: 13px; font-weight: 800; color: var(--green); white-space: nowrap; flex-shrink: 0; }
+  .volup-chip .vm { font-size: 10px; font-weight: 600; color: var(--faint); margin-left: 1px; }
+  .volup-chip-d { font-size: 11.5px; color: var(--quiet); line-height: 1.4; padding: 0 2px; }
 
 
   /* ---------- integrated inference (4축 동시 충족) ---------- */
@@ -869,6 +887,7 @@
 
   var TABS = [
     { id: "rec", label: "통합 추론 추천" },
+    { id: "volup", label: "거래량 상승" },
     { id: "sideways", label: "횡보 매집" },
     { id: "mabase", label: "바닥 이평수렴" },
     { id: "top", label: "종합 급등 TOP" },
@@ -1104,9 +1123,18 @@
       '<div class="rec-price-row"><span class="rec-price">' + fmtPrice(r.price) + '</span><span class="change ' + chgCls(r.change_24h) + '">' + fmtChg(r.change_24h) + ' (전일대비)</span>' +
         (r.value_short ? '<span class="rec-val">거래대금 ' + esc(r.value_short) + '원</span>' : "") + '</div>' +
       pillarChipsHtml(r) +
+      volChipHtml(r) +
       recInferHtml(r) +
       recLevelsHtml(r) +
     '</div>';
+  }
+  function volChipHtml(r) {
+    var v = r.vol_chip;
+    if (!v) return "";
+    return '<div class="volup-chip-row"><div class="volup-chip"><span class="vk">\u26A1 매수 거래량 가속</span>' +
+      '<span class="vl">' + esc(v.l) + '</span>' +
+      '<span class="vs">+' + Number(v.s).toFixed(1) + '<span class="vm">/' + v.m + '</span></span></div>' +
+      (v.d ? '<div class="volup-chip-d">' + esc(v.d) + '</div>' : "") + '</div>';
   }
   function renderRecommendations() {
     var el = $("recSection");
@@ -1117,7 +1145,7 @@
     var stamp = stateData && stateData.updated_label ? esc(stateData.updated_label) + " 기준" : "";
     var head = '<div class="rec-head"><h2 class="rec-title"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>통합 추론 추천 TOP ' + (rmeta.target || 5) + '</h2>' +
       '<span class="rec-sub">' + stamp + '</span></div>' +
-      '<p class="rec-criteria">일봉 바닥 이평수렴(30) · 60분봉 BB 압축(30) · 횡보 매집(20) · 패턴·수급(20) + 동시 충족 가점(3개 +5 · 4개 +10) — 급등 완료·과열 제외</p>';
+      '<p class="rec-criteria">일봉 바닥 이평수렴(30) · 60분봉 BB 압축(30) · 횡보 매집(20) · 패턴·수급(20) + 매수 거래량 가속 보너스(최대 8) + 동시 충족 가점(3개 +5 · 4개 +10) — 급등 완료·과열 제외</p>';
     if (!stateData) {
       el.innerHTML = head + '<div class="card"><div class="sheet-loading"><span class="spinner"></span>통합 추론 추천을 계산하는 중…</div></div>';
       return;
@@ -1141,7 +1169,17 @@
       }).join(" · ");
       html += '<p class="rec-excluded">추격 매수 방지로 제외한 급등·과열 종목: ' + exTxt + '</p>';
     }
-    html += '<p class="rec-foot">4개 축(일봉 바닥 이평수렴 30점 · 60분봉 볼린저 밴드 압축·전환 30점 · 횡보 박스권 매집 20점 · 유사패턴·수급 20점)을 합산하고 3개 축 동시 충족 +5점, 4개 축 모두 충족 +10점을 더합니다(100점 상한). 전일대비 +8% 초과·-8% 미만, 최근 3시간 +4.5% 이상·6시간 +6.5% 이상, RSI 65 이상, 볼린저 밴드 내 88% 이상, 최근 급등 리더, 스테이블코인, 24h 거래대금 3억 원 미만은 제외합니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 지지·목표 가격대는 최근 60분봉·일봉과 볼린저밴드 기반 참고용이며 투자 권유가 아닙니다.</p>';
+    html += '<p class="rec-foot">4개 축(일봉 바닥 이평수렴 30점 · 60분봉 볼린저 밴드 압축·전환 30점 · 횡보 박스권 매집 20점 · 유사패턴·수급 20점)을 합산하고, 거래량 급증 상승(매수 거래량 가속) 종목에는 최대 +8점 보너스와 칩을 더하며, 3개 축 동시 충족 +5점, 4개 축 모두 충족 +10점을 더합니다(100점 상한). 전일대비 +8% 초과·-8% 미만, 최근 3시간 +4.5% 이상·6시간 +6.5% 이상, RSI 65 이상, 볼린저 밴드 내 88% 이상, 최근 급등 리더, 스테이블코인, 24h 거래대금 3억 원 미만은 제외합니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다. 지지·목표 가격대는 최근 60분봉·일봉과 볼린저밴드 기반 참고용이며 투자 권유가 아닙니다.</p>';
+    var vsPicks = (stateData && stateData.vol_surge_picks) || [];
+    if (vsPicks.length) {
+      var vsPrev = vsPicks.slice(0, 3).map(function (x) {
+        return esc(x.name) + " 1분 " + Number(x.m1_ratio).toFixed(1) + "배 · 1시간 " + Number(x.h1_ratio).toFixed(1) + "배";
+      }).join(" · ");
+      html += '<button type="button" class="sw-banner" data-goto-tab="volup" aria-label="거래량 상승 탭 열기">' +
+        '<span class="sw-banner-k">거래량 상승 ' + vsPicks.length + '종목 · 1순위 ' + esc(vsPicks[0].name) + ' ' + Number(vsPicks[0].vol_score).toFixed(1) + '점</span>' +
+        '<span class="sw-banner-v">' + vsPrev + ' — 거래대금이 급증하며 상승하는 매수세 · 눌러서 거래량 상승 탭 보기</span>' +
+      '</button>';
+    }
     var swPicks = (stateData && stateData.sideways_picks) || [];
     if (swPicks.length) {
       var swPrev = swPicks.slice(0, 3).map(function (x) {
@@ -1178,6 +1216,7 @@
     return '<div class="rec-card sw-card rank' + r.rank + '" role="button" tabindex="0" data-sideways-sym="' + esc(r.symbol) + '" aria-label="' + r.rank + '위 ' + esc(r.name) + ' ' + esc(r.badge || "") + ' — 상세 분석 보기">' +
       '<div class="rec-top"><span class="rec-rank">' + r.rank + '</span>' +
         '<span class="rec-badge strong">' + esc(r.badge || "") + '</span>' +
+        (r.tier === "relaxed" ? '<span class="rec-stage">4.5% 완화 기준</span>' : "") +
         (r.stage ? '<span class="rec-stage" data-stage="' + esc(r.stage) + '">' + esc(r.stage) + '</span>' : "") +
         '<span class="rec-pick"><b>' + Number(r.sideways_score).toFixed(1) + '</b>점</span></div>' +
       '<div class="rec-name-row"><span class="rec-name">' + esc(r.name) + ' <span class="coin-sym">' + esc(r.symbol) + '</span></span></div>' +
@@ -1196,13 +1235,72 @@
     var html = '<section class="rec-section" aria-label="횡보 매집 종목">' +
       '<div class="rec-head"><h2 class="rec-title"><svg class="glyph" aria-hidden="true"><use href="#glyph-target"></use></svg>횡보 매집 종목</h2>' +
       '<span class="rec-sub">' + stamp + '</span></div>' +
-      '<p class="rec-criteria">전일대비 ±3.5% 이내 · 24h 박스권 변동폭 8% 이하 · 60분봉 20봉 변동폭·볼린저 밴드폭 압축 · 급등 리더·스테이블코인 제외 · 24h 거래대금 3억 원 이상</p>';
+      '<p class="rec-criteria">전일대비 ±2.5% 이내 · 24h 박스권 변동폭 4.0% 이하(후보 3개 미만 시 4.5% 이하 완화 표시) · 4.0% 이하 저변동 가점 +4 · 60분봉 20봉 변동폭·볼린저 밴드폭 압축 · 급등 리더·스테이블코인 제외 · 24h 거래대금 3억 원 이상</p>';
     if (!picks.length) {
       html += '<div class="card"><div class="empty">지금은 횡보 매집 조건을 모두 만족하는 종목이 없습니다. 잠시 후 실시간 재스캔해 보세요.</div></div></section>';
       return html;
     }
     html += '<div class="sw-list">' + picks.map(swCardHtml).join("") + '</div>' +
-      '<p class="rec-foot">박스권 변동폭이 좁을수록, 볼린저 밴드폭이 최근보다 압축될수록, 최근 3시간 거래대금이 1.2~3.5배로 서서히 늘수록, MACD·이동평균선이 수렴·전환할수록, 과거 급등 직전 패턴과 닮을수록 높은 횡보 매집 점수(100점)를 줍니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다.</p>' +
+      '<p class="rec-foot">v8부터 24h 변동폭 4.0% 이하·전일 ±2.5% 이내의 저등락폭 종목만 표시하고, 4.0% 이하에는 우선 가점(+4)을 줍니다. 후보가 3개 미만일 때만 변동폭 4.5% 이하를 완화 기준으로 섞어 보여 줍니다. 박스권 변동폭이 좁을수록, 볼린저 밴드폭이 최근보다 압축될수록, 최근 3시간 거래대금이 1.2~3.5배로 서서히 늘수록, MACD·이동평균선이 수렴·전환할수록, 과거 급등 직전 패턴과 닮을수록 높은 횡보 매집 점수(100점)를 줍니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다.</p>' +
+    '</section>';
+    return html;
+  }
+
+  /* ---------------- 거래량 급증 상승 (v8) ---------------- */
+  function volKrwPerMin(v) {
+    if (v == null || isNaN(v)) return "-";
+    var won = Number(v) * 10000;
+    if (won >= 1e8) return (won / 1e8).toFixed(2) + "억원/분";
+    if (won >= 1e4) return Math.round(won / 1e4).toLocaleString("ko-KR") + "만원/분";
+    return Math.round(won).toLocaleString("ko-KR") + "원/분";
+  }
+  function volKrwPerHour(v) {
+    if (v == null || isNaN(v)) return "-";
+    var x = Number(v);
+    if (x >= 1) return x.toFixed(2) + "억원/시간";
+    if (x >= 0.01) return Math.round(x * 10000).toLocaleString("ko-KR") + "만원/시간";
+    return Math.round(x * 1e8).toLocaleString("ko-KR") + "원/시간";
+  }
+  function volSurgeCardHtml(r) {
+    var parts = [];
+    parts.push('<span class="rec-metric">10분<b>' + fmtSigned(r.m1_chg, 2) + '%</b></span>');
+    parts.push('<span class="rec-metric">양봉(1분)<b>' + Number(r.m1_buy_pct).toFixed(0) + '%</b></span>');
+    parts.push('<span class="rec-metric">3시간<b>' + fmtSigned(r.h1_chg, 2) + '%</b></span>');
+    parts.push('<span class="rec-metric">양봉(1시간)<b>' + Number(r.h1_buy_pct).toFixed(0) + '%</b></span>');
+    var tags = r.tags || [];
+    return '<div class="rec-card sw-card volup-card rank' + r.rank + '" role="button" tabindex="0" data-volup-sym="' + esc(r.symbol) + '" aria-label="' + r.rank + '위 ' + esc(r.name) + ' ' + esc(r.badge || "") + ' — 상세 분석 보기">' +
+      '<div class="rec-top"><span class="rec-rank">' + r.rank + '</span>' +
+        '<span class="rec-badge strong">' + esc(r.badge || "") + '</span>' +
+        (r.stage ? '<span class="rec-stage" data-stage="' + esc(r.stage) + '">' + esc(r.stage) + '</span>' : "") +
+        '<span class="rec-pick"><span class="pk-l">거래량 점수</span><b>' + Number(r.vol_score).toFixed(1) + '</b></span></div>' +
+      '<div class="rec-name-row"><span class="rec-name">' + esc(r.name) + ' <span class="coin-sym">' + esc(r.symbol) + '</span></span></div>' +
+      '<div class="rec-price-row"><span class="rec-price">' + fmtPrice(r.price) + '</span><span class="change ' + chgCls(r.change_24h) + '">' + fmtChg(r.change_24h) + ' (전일대비)</span>' +
+        (r.value_short ? '<span class="rec-val">거래대금 ' + esc(r.value_short) + '원</span>' : "") + '</div>' +
+      '<div class="rec-levels">' +
+        '<div class="rec-level"><span class="k">1분봉 배수 · 가속도</span><span class="v">' + Number(r.m1_ratio).toFixed(2) + '배 · 가속 ' + Number(r.m1_accel).toFixed(2) + '배</span><span class="s">최근 10분÷직전 40분 · 후반15÷전반15분 · ' + esc(volKrwPerMin(r.m1_krw_man)) + '</span></div>' +
+        '<div class="rec-level"><span class="k">1시간봉 배수 · 가속도</span><span class="v">' + Number(r.h1_ratio).toFixed(2) + '배 · 가속 ' + Number(r.h1_accel).toFixed(2) + '배</span><span class="s">최근 3시간÷직전 18시간 · 최근 1시간÷직전 2시간 · ' + esc(volKrwPerHour(r.h1_krw_eok)) + '</span></div>' +
+      '</div>' +
+      '<div class="rec-metrics">' + parts.join("") + '</div>' +
+      (tags.length ? '<div class="rec-tags">' + tags.map(function (t) { return '<span class="rec-tag">' + esc(t) + '</span>'; }).join("") + '</div>' : "") +
+    '</div>';
+  }
+  function renderVolSurgeHtml() {
+    var picks = (stateData && stateData.vol_surge_picks) || [];
+    var meta = (stateData && stateData.vol_surge_meta) || {};
+    var stamp = stateData && stateData.updated_label ? esc(stateData.updated_label) + " 기준" : "";
+    var html = '<section class="rec-section" aria-label="거래량 급증 상승 종목">' +
+      '<div class="rec-head"><h2 class="rec-title"><svg class="glyph" aria-hidden="true"><use href="#glyph-flame"></use></svg>거래량 상승 종목</h2>' +
+      '<span class="rec-sub">' + stamp + '</span></div>' +
+      '<p class="rec-criteria">거래대금이 급증하며 상승하는 매수세 종목 · 최근 10분·3시간 등락률 모두 -0.1% 이상(하락 매도 폭탄 제외) · 양봉(종가≥시가) 거래대금 비중 1분 또는 1시간 55% 이상 · 거래대금 배수(1분·1시간) 1.3배 이상 · 전일 +12%·최근 3시간 +7% 초과 과열 제외 · 24h 거래대금 3억 원 이상</p>';
+    if (!picks.length) {
+      html += '<div class="card"><div class="empty">지금은 거래량 급증 상승(매수 가속) 조건을 모두 만족하는 종목이 없습니다. 하락·매도 우위 종목은 제외하고 있어요. 잠시 후 실시간 재스캔해 보세요.</div></div></section>';
+      return html;
+    }
+    if (meta.checked != null) {
+      html += '<p class="rec-notice"><b>' + esc((stateData.updated_label || "") + " 기준") + '</b> · ' + meta.checked + '종목 점검 · 조건 충족 ' + picks.length + '종목 — 완료 1분봉·60분봉 기준, 하락·매도 우위 제외</p>';
+    }
+    html += '<div class="sw-list">' + picks.map(volSurgeCardHtml).join("") + '</div>' +
+      '<p class="rec-foot">점수(100점) = 거래대금 급증 강도 40(1분 배수 24 + 1시간 배수 16) + 가속도 20(1분 12 + 1시간 8) + 상승 전환 25(10분 12 + 3시간 10 + 현재 1분봉 양봉 3) + 양봉 매수 비중 15 - 과열 감점. 1분 배수는 최근 10분 분당 평균 ÷ 직전 40분, 1분 가속은 후반 15분 ÷ 전반 15분, 1시간 배수는 최근 3시간 시간당 평균 ÷ 직전 18시간, 1시간 가속은 최근 1시간 ÷ 직전 2시간 평균입니다. 기술적 지표 기반 참고용이며 급등을 보장하지 않습니다.</p>' +
     '</section>';
     return html;
   }
@@ -1250,6 +1348,7 @@
   function countFor(tab) {
     var c = (stateData && stateData.candidates) || [];
     if (tab === "rec") return ((stateData && stateData.recommendations) || []).length;
+    if (tab === "volup") return ((stateData && stateData.vol_surge_picks) || []).length;
     if (tab === "sideways") return ((stateData && stateData.sideways_picks) || []).length;
     if (tab === "mabase") return ((stateData && stateData.ma_base_picks) || []).length;
     if (tab === "watch") return watchList().length;
@@ -1481,6 +1580,8 @@
     if (activeTab === "rec") {
       var recRows = sortedCandidates("rec").map(function (c, i) { return rowHtml(c, "rec", i + 1); }).join("");
       html += rowsCardHtml("통합 추론 추천 후보", "4개 축 통합 점수 순 · 급등 완료·과열 종목 제외", recRows, "후보가 없습니다.");
+    } else if (activeTab === "volup") {
+      html += renderVolSurgeHtml();
     } else if (activeTab === "sideways") {
       html += renderSidewaysHtml();
     } else if (activeTab === "mabase") {
@@ -2090,6 +2191,7 @@
     (stateData.candidates || []).forEach(patchPriceRow);
     (stateData.recommendations || []).forEach(patchPriceRow);
     (stateData.watch_recommendations || []).forEach(patchPriceRow);
+    (stateData.vol_surge_picks || []).forEach(patchPriceRow);
     (stateData.sideways_picks || []).forEach(patchPriceRow);
     (stateData.ma_base_picks || []).forEach(patchPriceRow);
     (stateData.leaders || []).forEach(patchPriceRow);
@@ -2255,6 +2357,8 @@
     }
     var row = e.target.closest(".row[data-sym]");
     if (row) openDetail(row.getAttribute("data-sym"));
+    var vuc = e.target.closest("[data-volup-sym]");
+    if (vuc) openDetail(vuc.getAttribute("data-volup-sym"));
     var swc = e.target.closest("[data-sideways-sym]");
     if (swc) openDetail(swc.getAttribute("data-sideways-sym"));
     var mbc = e.target.closest("[data-mabase-sym]");
@@ -2264,6 +2368,8 @@
     if (e.key !== "Enter" && e.key !== " ") return;
     var row = e.target.closest(".row[data-sym]");
     if (row && e.target === row) { e.preventDefault(); openDetail(row.getAttribute("data-sym")); }
+    var vuc = e.target.closest("[data-volup-sym]");
+    if (vuc && e.target === vuc) { e.preventDefault(); openDetail(vuc.getAttribute("data-volup-sym")); }
     var swc = e.target.closest("[data-sideways-sym]");
     if (swc && e.target === swc) { e.preventDefault(); openDetail(swc.getAttribute("data-sideways-sym")); }
     var mbc = e.target.closest("[data-mabase-sym]");
